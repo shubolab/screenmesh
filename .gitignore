@@ -1,0 +1,19 @@
+# Local build and packaging
+/.build/
+/dist/
+/engine/engine
+/engine/*.test
+*.app/
+*.dmg
+*.zip
+.DS_Store
+__pycache__/
+xcuserdata/
+# Keep local credentials and overrides out of the repository
+*.screenmesh
+*.pem
+*.key
+.env
+.env.*
+*.local
+/keys/
