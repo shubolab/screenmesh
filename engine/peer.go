@@ -1,3 +1,5 @@
+//go:build darwin || windows
+
 package main
 
 import (
@@ -9,15 +11,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/hashicorp/yamux"
-	"golang.zx2c4.com/wireguard/tun"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 type command struct {
@@ -48,21 +50,6 @@ func emit(kind string, value any) {
 	printMu.Lock()
 	defer printMu.Unlock()
 	fmt.Println(string(b))
-}
-func checkSharing() bool {
-	c, e := net.DialTimeout("tcp4", "127.0.0.1:5900", time.Second)
-	if e != nil {
-		return false
-	}
-	defer c.Close()
-	c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var hdr [12]byte
-	_, e = io.ReadFull(c, hdr[:])
-	return e == nil && bytes.HasPrefix(hdr[:], []byte("RFB "))
-}
-func managedDesktop() bool {
-	d, e := os.ReadFile("/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd")
-	return e == nil && string(bytes.TrimSpace(d)) == "enabled"
 }
 func (a *endpoint) begin(incoming bool, tcpPeer string) (context.Context, int) {
 	a.mu.Lock()
@@ -113,12 +100,16 @@ func (a *endpoint) incomingConn(c net.Conn) {
 	if e != nil {
 		return
 	}
+	if !a.self.accepts(m.Self, m.Op) {
+		put(c, Message{Error: "连接协议与设备系统不匹配"})
+		return
+	}
 	if !a.allow.Load() || !a.sharing.Load() {
 		put(c, Message{Error: "对方未开启被控"})
 		return
 	}
 	var tcpPeer string
-	if m.Op == "tcp" {
+	if m.Op == "tcp" || m.Op == "rdp" {
 		tcpPeer = m.Self.ID
 	}
 	ctx, gen := a.begin(true, tcpPeer)
@@ -131,89 +122,72 @@ func (a *endpoint) incomingConn(c net.Conn) {
 	cancel := context.AfterFunc(ctx, func() { c.SetDeadline(time.Now()); c.Close() })
 	defer cancel()
 	emit("incoming", m.Self.Name)
-	if m.Op == "stream" {
-		a.runUDP(ctx, nil, c, m, "host")
+	if m.Op == "udp" || m.Op == "stream" {
+		a.incomingUDP(ctx, c, m)
 		return
 	}
-	if m.Op == "udp" {
-		if !m.Self.High || !m.Self.Fresh || m.Slot == 0 || m.Slot > 63 {
-			put(c, Message{Error: "请将主控端更新到新版 ScreenMesh，或改用兼容转发"})
-			return
-		}
-		if !a.self.High {
-			put(c, Message{Error: "对方不支持苹果高性能模式，请使用标准模式"})
-			return
-		}
-		t, e := a.pool.acquire(ctx, "host", m.Slot)
-		if e != nil {
-			emit("error", e.Error())
-			put(c, Message{Error: "对方取消了授权或接口创建失败"})
-			return
-		}
-		a.runUDP(ctx, t, c, m, "host")
-		return
-	}
-	if m.Op != "tcp" {
-		return
-	}
-	local, e := net.DialTimeout("tcp4", "127.0.0.1:5900", 3*time.Second)
+	local, e := net.DialTimeout("tcp4", a.self.desktopAddress(), 3*time.Second)
 	if e != nil {
-		put(c, Message{Error: "无法打开对方屏幕共享服务"})
+		put(c, Message{Error: "无法打开对方远程桌面服务，请检查系统设置"})
 		return
 	}
 	defer local.Close()
 	if put(c, Message{Op: "ok"}) != nil {
 		return
 	}
-	emit("route", "兼容转发 · SSH")
+	emit("route", desktopRoute(m.Op))
 	copyBoth(c, local)
 }
-func (a *endpoint) connect(cmd command) {
+func desktopRoute(op string) string {
+	if op == "rdp" {
+		return "Windows RDP · TCP / SSH"
+	}
+	return "屏幕共享 · TCP / SSH"
+}
+func (a *endpoint) connect(cmd command, devices []DeviceInfo) {
 	ctx, gen := a.begin(false, "")
 	if ctx == nil {
+		emit("error", "已有会话，请先停止转发")
 		return
 	}
-	defer a.end(gen)
 	emit("outgoing", cmd.ID)
-	if cmd.Op == "udp" || cmd.Op == "stream" {
-		var slot byte
-		var t tun.Device
-		var e error
-		wait := 12 * time.Second
-		if cmd.Op == "udp" {
-			slot = nextSlot()
-			t, e = a.pool.acquire(ctx, "viewer", slot)
-			if e != nil {
-				if ctx.Err() == nil {
-					emit("error", e.Error())
-				}
-				return
-			}
-			wait = 145 * time.Second
-			emit("route", "等待对方授权")
-		} else {
-			emit("route", "正在协商 UDP 通道")
+	var target DeviceInfo
+	for _, d := range devices {
+		if d.ID == cmd.ID {
+			target = d
+			break
 		}
-		c, m, e := queryContext(ctx, a.session, Message{Op: cmd.Op, Dest: cmd.ID, Slot: slot}, wait)
-		if e != nil {
-			if t != nil {
-				t.Close()
-			}
-			if ctx.Err() == nil {
-				emit("error", e.Error())
-			}
-			return
-		}
-		defer c.Close()
-		if slot != 0 && m.Slot != slot {
-			t.Close()
-			emit("error", "对方版本不兼容，请将两端都更新到 0.4.1")
-			return
-		}
-		a.runUDP(ctx, t, c, m, "viewer")
+	}
+	switch {
+	case target.ID == "" || !target.Sharing:
+		emit("error", "设备已离线或未开启被控，请刷新后重试")
+	case !target.accepts(a.self, cmd.Op):
+		emit("error", "连接协议与设备系统不匹配")
+	case cmd.Op == "udp" && (!a.self.High || !target.High || !target.Fresh):
+		emit("error", "双方需使用支持高性能模式的新版 Mac 客户端")
+	case cmd.Op == "stream" && !target.Stream:
+		emit("error", "请更新对方客户端或选择兼容转发")
+	default:
+		go a.forward(ctx, gen, cmd)
 		return
 	}
-	ln, e := net.Listen("tcp4", "127.0.0.1:0")
+	a.end(gen)
+}
+func (a *endpoint) forward(ctx context.Context, gen int, cmd command) {
+	defer a.end(gen)
+	if cmd.Op == "udp" || cmd.Op == "stream" {
+		a.outgoingUDP(ctx, cmd)
+		return
+	}
+	bind := "127.0.0.1:0"
+	event := "open"
+	if cmd.Op == "rdp" {
+		event = "openRDP"
+		if runtime.GOOS == "windows" {
+			bind = "127.0.0.2:0"
+		}
+	}
+	ln, e := net.Listen("tcp4", bind)
 	if e != nil {
 		emit("error", e.Error())
 		return
@@ -221,10 +195,21 @@ func (a *endpoint) connect(cmd command) {
 	defer ln.Close()
 	cancel := context.AfterFunc(ctx, func() { ln.Close() })
 	defer cancel()
-	emit("route", "兼容转发 · SSH")
-	emit("open", ln.Addr().String())
+	if ctx.Err() != nil {
+		return
+	}
+	emit("route", desktopRoute(cmd.Op))
+	emit(event, ln.Addr().String())
+	a.serveProxy(ctx, ln, cmd)
+}
+
+func (a *endpoint) serveProxy(ctx context.Context, ln net.Listener, cmd command) {
 	_ = serveDesktop(ctx, ln, func(ctx context.Context) (net.Conn, error) {
-		c, _, e := queryContext(ctx, a.session, Message{Op: "tcp", Dest: cmd.ID}, 9*time.Second)
+		c, response, e := queryContext(ctx, a.session, Message{Op: cmd.Op, Dest: cmd.ID}, 9*time.Second)
+		if e == nil && (response.Op != "ok" || response.Self.ID != cmd.ID || !response.Self.accepts(a.self, cmd.Op)) {
+			c.Close()
+			return nil, fmt.Errorf("对方设备或协议已改变，请刷新后重试")
+		}
 		return c, e
 	})
 }
@@ -270,12 +255,13 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 			case "release":
 				go a.pool.releaseIdle()
 			case "refresh":
-				a.sharing.Store(checkSharing())
+				a.sharing.Store(a.allow.Load() && checkSharing())
 			case "allow":
 				a.allow.Store(cmd.Allow)
 				if cmd.Allow {
 					a.sharing.Store(checkSharing())
 				} else {
+					a.sharing.Store(false)
 					a.mu.Lock()
 					incoming := a.incoming
 					a.mu.Unlock()
@@ -286,8 +272,8 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 				}
 			case "stop":
 				a.end(0)
-			case "tcp", "udp", "stream":
-				go a.connect(cmd)
+			case "tcp", "rdp", "udp", "stream":
+				a.connect(cmd, m.Devices)
 			}
 		}
 	}
@@ -323,7 +309,11 @@ func main() {
 		cancel()
 	}()
 	private, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	info := DeviceInfo{ID: hex.EncodeToString(private.PublicKey().Bytes()[:10]), Key: hex.EncodeToString(private.PublicKey().Bytes()), Name: os.Args[3], Chip: os.Args[4], High: supportsHigh(), Stream: true, Fresh: true}
+	info := DeviceInfo{
+		Platform: runtime.GOOS, ID: hex.EncodeToString(private.PublicKey().Bytes()[:10]),
+		Key: hex.EncodeToString(private.PublicKey().Bytes()), Name: os.Args[3], Chip: os.Args[4],
+		High: supportsHigh(), Stream: runtime.GOOS == "darwin", Fresh: runtime.GOOS == "darwin",
+	}
 	allow := os.Args[5] == "yes"
 	first := true
 	for ctx.Err() == nil {
@@ -335,7 +325,7 @@ func main() {
 		// A reconnect gets a new SSH session. Never carry an idle helper
 		// across this boundary, even when the SSH target stays the same.
 		a := &endpoint{pool: new(interfacePool), session: session, self: info, private: private.Bytes(), host: host}
-		a.sharing.Store(checkSharing())
+		a.sharing.Store(allow && checkSharing())
 		a.allow.Store(allow)
 		err := a.loop(ctx, commands)
 		a.pool.close()
@@ -355,5 +345,47 @@ func main() {
 			return
 		case <-time.After(3 * time.Second):
 		}
+	}
+}
+
+const desktopLimit = 4
+
+// An authentication dialog can hold a socket open even after a failed
+// login. A new attempt must still get its own RFB connection.
+func serveDesktop(parent context.Context, ln net.Listener, dial func(context.Context) (net.Conn, error)) error {
+	ctx, cancel := context.WithCancel(parent)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	slots := make(chan struct{}, desktopLimit)
+	for {
+		client, e := ln.Accept()
+		if e != nil {
+			return e
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			client.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			defer client.Close()
+			remote, e := dial(ctx)
+			if e != nil {
+				if ctx.Err() == nil {
+					emit("error", e.Error())
+				}
+				return
+			}
+			closeConnections := context.AfterFunc(ctx, func() { client.Close(); remote.SetDeadline(time.Now()); remote.Close() })
+			defer closeConnections()
+			copyBoth(client, remote)
+		}()
 	}
 }

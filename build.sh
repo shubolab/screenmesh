@@ -7,7 +7,7 @@ app="$PWD/dist/ScreenMesh.app"
 contents=$app/Contents
 mkdir -p "$root/ScreenMesh.iconset" "$contents"/{Resources,Helpers,MacOS}
 cp ui/Info.plist "$contents/"
-cp NOTICE.txt "$contents/Resources/"
+cp NOTICE.txt ui/index.html "$contents/Resources/"
 swift ui/icon.swift "$root/ScreenMesh.iconset"
 iconutil -c icns "$root/ScreenMesh.iconset" -o "$contents/Resources/ScreenMesh.icns"
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk

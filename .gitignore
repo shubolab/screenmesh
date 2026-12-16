@@ -17,3 +17,8 @@ xcuserdata/
 .env.*
 *.local
 /keys/
+
+/ui/node_modules/
+/ui/*.syso
+/ui/viewer.bundle.js
+/ui/ui.exe

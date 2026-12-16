@@ -6,7 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
+
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -17,48 +17,6 @@ import (
 // at the edges and carry the middle leg inside the encrypted UDP tunnel.
 // In high-performance mode the OS owns both IP endpoints instead.
 var desktop = netip.MustParseAddrPort(virtualHost + ":5900")
-
-const desktopLimit = 4
-
-// An authentication dialog can hold a socket open even after a failed
-// login. A new attempt must still get its own RFB connection.
-func serveDesktop(parent context.Context, ln net.Listener, dial func(context.Context) (net.Conn, error)) error {
-	ctx, cancel := context.WithCancel(parent)
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer cancel()
-	stop := context.AfterFunc(ctx, func() { ln.Close() })
-	defer stop()
-	slots := make(chan struct{}, desktopLimit)
-	for {
-		client, e := ln.Accept()
-		if e != nil {
-			return e
-		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			client.Close()
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			defer client.Close()
-			remote, e := dial(ctx)
-			if e != nil {
-				if ctx.Err() == nil {
-					emit("error", e.Error())
-				}
-				return
-			}
-			closeConnections := context.AfterFunc(ctx, func() { client.Close(); remote.SetDeadline(time.Now()); remote.Close() })
-			defer closeConnections()
-			copyBoth(client, remote)
-		}()
-	}
-}
 
 func acceptDesktop(ctx context.Context, ln net.Listener, stack *netstack.Net, role string) error {
 	return serveDesktop(ctx, ln, func(ctx context.Context) (net.Conn, error) {
@@ -235,4 +193,65 @@ func (a *endpoint) runUDP(parent context.Context, t tun.Device, c net.Conn, m Me
 		case <-ticker.C:
 		}
 	}
+}
+
+func (a *endpoint) incomingUDP(ctx context.Context, c net.Conn, m Message) {
+	if m.Op == "stream" {
+		a.runUDP(ctx, nil, c, m, "host")
+		return
+	}
+	if m.Op == "udp" {
+		if !m.Self.High || !m.Self.Fresh || m.Slot == 0 || m.Slot > 63 {
+			put(c, Message{Error: "请将主控端更新到新版 ScreenMesh，或改用兼容转发"})
+			return
+		}
+		if !a.self.High {
+			put(c, Message{Error: "对方不支持苹果高性能模式，请使用标准模式"})
+			return
+		}
+		t, e := a.pool.acquire(ctx, "host", m.Slot)
+		if e != nil {
+			emit("error", e.Error())
+			put(c, Message{Error: "对方取消了授权或接口创建失败"})
+			return
+		}
+		a.runUDP(ctx, t, c, m, "host")
+	}
+}
+func (a *endpoint) outgoingUDP(ctx context.Context, cmd command) {
+	var slot byte
+	var t tun.Device
+	var e error
+	wait := 12 * time.Second
+	if cmd.Op == "udp" {
+		slot = nextSlot()
+		t, e = a.pool.acquire(ctx, "viewer", slot)
+		if e != nil {
+			if ctx.Err() == nil {
+				emit("error", e.Error())
+			}
+			return
+		}
+		wait = 145 * time.Second
+		emit("route", "等待对方授权")
+	} else {
+		emit("route", "正在协商 UDP 通道")
+	}
+	c, m, e := queryContext(ctx, a.session, Message{Op: cmd.Op, Dest: cmd.ID, Slot: slot}, wait)
+	if e != nil {
+		if t != nil {
+			t.Close()
+		}
+		if ctx.Err() == nil {
+			emit("error", e.Error())
+		}
+		return
+	}
+	defer c.Close()
+	if slot != 0 && m.Slot != slot {
+		t.Close()
+		emit("error", "对方版本不兼容，请将两端都更新到 0.4.1")
+		return
+	}
+	a.runUDP(ctx, t, c, m, "viewer")
 }

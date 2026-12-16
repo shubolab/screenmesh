@@ -11,16 +11,46 @@ import (
 )
 
 type DeviceInfo struct {
-	ID      string
-	Name    string
-	Chip    string
-	Sharing bool
-	High    bool
-	Managed bool
-	Stream  bool
-	Fresh   bool
-	Key     string
+	ID       string
+	Platform string `json:",omitempty"`
+	Name     string
+	Chip     string
+	Sharing  bool
+	High     bool
+	Managed  bool
+	Stream   bool
+	Fresh    bool
+	Key      string
 }
+
+// Pre-0.5 peers were exclusively Macs. Unknown explicit platforms are never
+// granted a service. No message can supply a destination port.
+func (d DeviceInfo) mac() bool { return d.Platform == "" || d.Platform == "darwin" }
+func (d DeviceInfo) accepts(viewer DeviceInfo, op string) bool {
+	if !viewer.mac() && viewer.Platform != "windows" {
+		return false
+	}
+	switch op {
+	case "rdp":
+		return d.Platform == "windows" && viewer.Platform != ""
+	case "tcp":
+		return d.mac()
+	case "udp", "stream":
+		return d.mac() && viewer.mac()
+	}
+	return false
+}
+
+func (d DeviceInfo) desktopAddress() string {
+	if d.Platform == "windows" {
+		return "127.0.0.1:3389"
+	}
+	if d.mac() {
+		return "127.0.0.1:5900"
+	}
+	return ""
+}
+
 type Message struct {
 	Op      string
 	Self    DeviceInfo

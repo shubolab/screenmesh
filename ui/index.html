@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:*; img-src data: blob:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>ScreenMesh</title>
+<style>
+*{box-sizing:border-box}
+:root{--blue:#2069ef;--ink:#16243d;--muted:#5e6f86;--line:#dfe6f0;--pale:#edf4ff;--green:#0bb678;--danger:#c44138}
+body{margin:0;color:var(--ink);background:white;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;user-select:none}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer;border:none;border-radius:8px;background:transparent;padding:8px 13px;transition:background .15s}
+button{font-weight:550;white-space:nowrap}
+button:hover,select:hover{background:#e9eff8}
+button:disabled,select:disabled{cursor:default;opacity:.48}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #8ec1ff;outline-offset:2px}
+input{min-width:0;border:1px solid var(--line);border-radius:8px;background:white;padding:11px 13px;user-select:text}
+input::placeholder{color:#8391a7}
+[hidden]{display:none!important}
+h1,h2,p{margin:0}
+h1{font-size:22px;letter-spacing:.3px}
+h2{font-size:17px}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.flex,header,footer,.device,.state{display:flex;align-items:center;gap:10px}
+.grow{flex:1;min-width:0}
+.muted,.state,footer{font-size:13px;color:var(--muted)}
+.mono{font:13px ui-monospace,Consolas,monospace;user-select:text}
+.ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#app{max-width:1180px;margin:auto;min-width:590px;min-height:560px;height:100vh;display:flex;flex-direction:column;padding:0 4.4%}
+header{height:62px;flex:none}
+#logo{width:31px;height:31px;color:white;border-radius:9px;background:linear-gradient(150deg,#55b2ff,#1452f3);display:grid;place-items:center}
+header strong{font-size:18px;letter-spacing:-.4px}
+#status{font-variant-numeric:tabular-nums}
+#settings{position:relative;margin-right:-6px;padding:7px;color:var(--muted);display:flex}
+#settings.chosen:after{content:"";position:absolute;top:3px;right:3px;border-radius:50%;width:7px;height:7px;background:var(--blue)}
+.dot{display:inline-block;width:8px;height:8px;background:#aab5c4;border-radius:50%;flex-shrink:0}
+.green{background:var(--green)}.amber{background:#e59b2f}
+#banner{padding:24px 26px;color:white;border-radius:15px;position:relative;isolation:isolate;overflow:hidden;background:linear-gradient(118deg,#1b61eb,#2b83fa 69%,#53aaff);flex:none}
+#banner .flex{max-width:62%;min-width:385px;margin-top:16px}
+#diagram{width:34%;height:175px;position:absolute;z-index:-1;right:2%;top:50%;transform:translateY(-50%);stroke-width:2.2;color:#fff}
+#server{flex:1;padding-left:15px;color:var(--ink);border:none;height:41px;font-size:15px}
+#server:read-only{color:#345276;background:#eef6ff}
+#join{height:41px;background:white;color:#155cdd;padding:0 22px}
+#join:hover{background:#dfedff}
+#join.disconnect{background:#1459cd77;color:white;border:1px solid #ffffff59}
+.device{padding:13px 17px;border:1px solid var(--line);border-radius:12px;gap:14px;flex:none}
+#local{background:#f7f9fd;margin:19px 0 15px}
+.icon{display:grid;place-items:center;width:43px;height:43px;background:var(--pale);color:var(--blue);border-radius:11px;flex:none}
+.icon svg{width:24px;height:24px}
+.name{font-size:15px;font-weight:600;margin-bottom:5px}
+.state{gap:7px;white-space:nowrap;overflow:hidden}
+.state .dot{width:7px;height:7px}
+.tag,#count{font-weight:500;font-size:12px;color:var(--muted);background:#edf0f6;border-radius:5px;padding:3px 7px}
+#local .tag{color:var(--blue);background:#e5eeff;margin-right:7px}
+label{font-size:13px;cursor:pointer}
+#allow{appearance:none;width:36px;height:21px;background:#c5cedc;padding:3px;border-radius:12px;border:0;cursor:pointer;margin:0}
+#allow:checked{background:var(--blue)}
+#allow:before{content:"";display:block;width:15px;height:15px;border-radius:50%;background:white;box-shadow:0 1px 3px #0002;transition:transform .15s}
+#allow:checked:before{transform:translateX(15px)}
+#heading{height:41px;margin-bottom:9px;flex:none}
+#refresh{display:flex;padding:6px;color:var(--muted)}
+#refresh svg{width:17px;height:17px}
+#mode{font-size:13px;color:#2757a6;background:#edf4ff;padding:7px 8px}
+#list{flex:1;min-height:102px;overflow:auto;padding:3px 2px;margin:0 -2px}
+#list .device{margin-bottom:9px}
+.primary{background:var(--blue);color:#fff;padding:10px 17px}
+.primary:hover{background:#145ad9}.primary:disabled{background:#91a1b8}
+.link{color:var(--blue);padding:7px}
+.stop{color:var(--danger);padding:7px}
+#call{background:#eaf3ff;border:0;margin-bottom:8px}
+#address{margin-left:8px}
+#empty{display:grid;place-content:center;justify-items:center;height:100%;text-align:center;padding:10px;gap:8px}
+#empty svg{color:#80aaf7;width:40px;height:40px}
+#empty b{font-size:15px}
+footer{border-top:1px solid var(--line);min-height:55px;flex:none;line-height:1.5}
+footer.warn{color:var(--danger)}
+#notice{overflow-wrap:anywhere;user-select:text}
+dialog{padding:23px;border:1px solid var(--line);border-radius:16px;color:var(--ink);box-shadow:0 15px 65px #15244632;width:388px}
+dialog::backdrop{background:#14284442}
+dialog p{margin:15px 0;line-height:1.7;overflow-wrap:anywhere}
+#screen{position:fixed;inset:0;display:flex;flex-direction:column;background:#101626;color:white}
+#screen nav{padding:5px 15px;min-height:43px}
+#screen nav button:hover{background:#32415e}
+#display{flex:1;min-height:0}
+#credentials input{display:block;width:100%;margin:14px 0}
+@media(max-width:740px){#app{padding:0 19px}#diagram{width:26%}#banner{padding:21px}#local{margin:12px 0} .device{gap:9px;padding:10px} .state{font-size:12px}#call .icon{display:none}}
+</style>
+<svg aria-hidden="true" style="display:none">
+<symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M9 21h6m-3-4v4"/></symbol>
+<symbol id="pc" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 4l9-1v8H2zm11-1.2L22 2v9h-9zM2 13h9v8l-9-1zm11 0h9v9l-9-.9z"/></symbol>
+<symbol id="arrows" viewBox="0 0 24 24"><path d="M3 8h17l-4-4M21 16H4l4 4"/></symbol>
+<symbol id="pair" viewBox="0 0 24 24"><path d="M11 16H3a1 1 0 01-1-1V5a1 1 0 011-1h14a1 1 0 011 1v3M6 20h4m-2-4v4"/><rect x="13" y="11" width="9" height="7" rx="1"/><path d="M12 20h11"/></symbol>
+</svg>
+<main id="app">
+<header>
+<span id="logo"><svg><use href="#pair"/></svg></span>
+<strong>ScreenMesh</strong><span id="version" class="muted"></span><span class="grow"></span>
+<span id="signal" class="dot"></span><span class="muted" id="status" role="status">未连接</span>
+<button id="settings" title="SSH 登录设置" aria-label="SSH 登录设置"><svg viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.4"/><circle cx="15" cy="17" r="2.4"/></svg></button>
+</header>
+<section id="banner">
+<svg id="diagram" aria-hidden="true" viewBox="0 0 270 170">
+<g opacity=".15" stroke-width="1.3"><circle cx="135" cy="85" r="67"/><circle cx="135" cy="85" r="98"/><circle cx="135" cy="85" r="128"/></g>
+<g opacity=".9"><rect x="21" y="64" width="48" height="33" rx="4"/><path d="M45 98v8m-10 0h20M203 95V67a3 3 0 013-3h36a3 3 0 013 3v28m-48 3h54l-4 5h-46z"/>
+<circle fill="#ffffff25" stroke="none" cx="135" cy="85" r="24"/><path d="M123 80h23l-6-6m7 16h-23l6 6"/><path stroke-width="4" stroke-dasharray=".1 9" d="M81 85h21m66 0h21"/></g>
+</svg>
+<h1 id="title">连接 SSH 中转机</h1>
+<div class="flex"><input id="server" aria-label="SSH 地址" spellcheck="false" autocomplete="off" placeholder="SSH 别名或 用户@主机:端口" maxlength="255"><button id="join">连接</button></div>
+</section>
+<section class="device" id="local">
+<div class="icon"><svg><use id="localIcon" href="#monitor"/></svg></div>
+<div class="grow"><div class="name ellipsis"><span class="tag">本机</span><span id="machine"></span></div><div class="state"><span class="dot" id="localDot"></span><span id="localState" class="ellipsis"></span></div></div>
+<label class="flex">允许本机被控<input id="allow" type="checkbox" role="switch"></label>
+</section>
+<div id="heading" class="flex"><h2>在线设备</h2><span id="count">0</span>
+<button id="refresh" aria-label="刷新设备" title="刷新设备和本机共享状态"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 10-1.2 7M20 4v6h-6"/></svg></button>
+<div class="grow"></div><label class="flex muted" id="modes">Mac 屏幕共享<select id="mode"><option value="tcp">兼容转发</option><option value="stream">标准 · UDP</option><option value="udp" id="high">苹果高性能 · 实验性</option></select></label>
+</div>
+<section class="device" id="call" hidden>
+<div class="icon"><svg><use href="#arrows"/></svg></div>
+<div class="grow"><div class="name ellipsis" id="current"></div><div class="muted ellipsis"><span id="route"></span><span id="address" class="mono"></span></div></div>
+<button class="link" id="reopen">打开屏幕共享</button><button class="stop" id="stop">停止转发</button>
+</section>
+<div id="list"></div>
+<footer><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></svg><span id="notice" class="grow"></span><button id="action" class="link" hidden></button></footer>
+</main>
+<template id="row"><article class="device"><div class="icon"><svg><use href="#monitor"/></svg></div><div class="grow"><div class="name ellipsis"></div><div class="state"><span class="dot"></span><span class="ellipsis"></span></div></div><button class="primary">远程控制</button></article></template>
+<template id="none"><div id="empty"><svg><use href="#pair"/></svg><b></b><span class="muted">在其他 Mac 或 Windows 电脑上登录同一台中转机的同一 Linux 账户，即可互相发现。</span></div></template>
+<dialog id="keys">
+<div class="flex"><h2 class="grow">SSH 登录设置</h2><button id="closeKeys">完成</button></div>
+<p class="muted">可填 SSH 别名或 user@relay.example.com:2222。首次连接请核对服务器指纹。私钥保留在本机。</p>
+<p id="identity" class="mono"></p>
+<div class="flex"><button class="primary" id="pick">选择私钥</button><button id="reset">使用系统配置</button></div>
+</dialog>
+<section id="screen" hidden><nav class="flex"><strong class="grow ellipsis" id="viewerTitle"></strong><button id="fit">实际大小</button><button id="exitView">结束控制</button></nav><div id="display"></div></section>
+<dialog id="credentials"><h2 id="loginTitle">登录被控 Mac</h2><p class="muted" id="loginHint"></p><input id="username" placeholder="Mac 账户名" aria-label="Mac 账户名" autocomplete="off"><input id="password" placeholder="密码" type="password" autocomplete="off" aria-label="密码"><div class="flex"><button id="cancelLogin">取消</button><button class="primary grow" id="login">登录</button></div></dialog>
+<!--VIEWER-->
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const text = (id, value) => $(id).textContent = value
+const mac = !!window.webkit?.messageHandlers?.mesh
+let queue = Promise.resolve()
+function send(op, extra = {}) {
+  const cmd = {op, ...extra}
+  if (mac) return window.webkit.messageHandlers.mesh.postMessage(cmd)
+  queue = queue.then(async () => {
+    const res = await fetch('command', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(cmd)})
+    if (!res.ok) throw Error('command')
+  }).catch(() => warn('无法与本地程序通信，请重新打开 ScreenMesh。'))
+}
+const state = {running:false, online:false, devices:[], sharing:false, managed:false, leased:false}
+let issue = '', install = false, call = null, pending = false, lastList = ''
+const service = mac ? '屏幕共享' : '远程桌面'
+function warn(message, missing = false) {
+  issue = message
+  install = missing
+  render()
+}
+function hint() {
+  let message = '', action = '', callback
+  if (issue) {
+    message = issue
+    action = install ? '获取 Windows App' : '关闭'
+    callback = () => install ? send('install') : warn('')
+  } else if (!call && state.leased) {
+    message = '同一方向重连可复用临时网卡授权，空闲 10 分钟后自动结束。'
+    action = '结束授权'
+    callback = () => send('release')
+  } else if (state.online && $('allow').checked && (!state.sharing || state.managed)) {
+    message = state.managed ? '远程管理已接管共享，请确认登录账户有「观察」和「控制」权限。' :
+      mac ? '未检测到屏幕共享。请在系统设置中开启，再刷新设备列表。' :
+      '未检测到 RDP。请确认系统支持被控，开启远程桌面后刷新。'
+    action = '打开设置'
+    callback = () => send('settings')
+  } else if (call?.kind === 'openRDP') {
+    message = '请核对远程电脑的证书，再使用被控 Windows 的账户登录。'
+  } else if (call?.route?.includes('SSH 备用')) {
+    message = '部分流量正通过 SSH 转发。画面卡顿时可尝试单屏或降低实际分辨率。'
+  } else if (mac && $('mode').value === 'udp') {
+    message = '高性能需两端为 Apple 芯片、macOS 14 或更高版本。首次连接需双方授权临时网卡。'
+  } else if (mac && $('mode').value === 'stream') {
+    message = 'Mac 屏幕共享请选择「标准」。UDP 受限时会自动切回 SSH。'
+  } else {
+    message = '连接 Windows 时使用 RDP，连接 Mac 时使用屏幕共享。登录权限由被控电脑管理。'
+  }
+  text('notice', message)
+  $('notice').parentElement.classList.toggle('warn', !!issue)
+  text('action', action)
+  $('action').hidden = !action
+  $('action').onclick = callback || null
+}
+function renderDevices() {
+  const busy = !!call || pending
+  const signature = JSON.stringify([state.devices, busy, state.running, state.online, $('mode').value])
+  if (lastList === signature) return
+  lastList = signature
+  const list = $('list'), scroll = list.scrollTop
+  list.replaceChildren()
+  if (!state.devices.length) {
+    list.append($('none').content.cloneNode(true))
+    list.querySelector('b').textContent = state.online ? '等待其他设备上线' : state.running ? '正在通过 SSH 连接' : '尚未连接中转机'
+  }
+  for (const d of state.devices) {
+    const row = $('row').content.firstElementChild.cloneNode(true)
+    const win = d.Platform === 'windows'
+    const known = win || !d.Platform || d.Platform === 'darwin'
+    const allowed = known && d.Sharing
+    const op = win ? 'rdp' : mac ? $('mode').value : 'tcp'
+    const platform = win ? 'Windows' : known ? 'macOS' : '未知系统'
+    const mode = {tcp:'屏幕共享',rdp:'RDP',stream:'屏幕共享 · UDP',udp:'苹果高性能'}[op]
+    const status = !known ? '暂不支持' : !allowed ? '未允许被控或服务未开启' : d.Managed ? '远程管理 · 请确认权限' : '可连接'
+    row.querySelector('use').setAttribute('href', win ? '#pc' : '#monitor')
+    row.querySelector('.name').textContent = d.Name || platform
+    row.querySelector('.state .ellipsis').textContent = [platform, d.Chip, known && mode, status, d.ID.slice(-5).toUpperCase()].filter(Boolean).join('  ·  ')
+    row.querySelector('.dot').classList.add(allowed ? 'green' : 'amber')
+    const button = row.querySelector('button')
+    button.disabled = !allowed || busy
+    button.textContent = win ? '连接 RDP' : '远程控制'
+    button.onclick = () => {
+      if (op === 'udp' && (!d.Fresh || !d.High)) return warn('对方不支持苹果高性能，请选择兼容转发或标准 UDP。')
+      if (op === 'stream' && !d.Stream) return warn('请更新对方的 ScreenMesh，或选择兼容转发。')
+      pending = true
+      warn('')
+      send(op, {id:d.ID})
+    }
+    list.append(row)
+  }
+  list.scrollTop = scroll
+}
+function render() {
+  const {online, running, sharing, managed, devices, delay} = state
+  const allow = $('allow').checked
+  $('signal').className = 'dot ' + (online ? 'green' : running ? 'amber' : '')
+  text('status', online ? '中转机在线  ·  ' + delay + ' ms' : running ? '正在连接' : '未连接')
+  $('status').title = 'SSH 设备列表查询耗时，不含桌面编解码'
+  text('title', online ? '已连接中转机' : running ? '正在连接中转机' : '连接 SSH 中转机')
+  text('join', online ? '断开' : running ? '取消' : '连接')
+  $('join').classList.toggle('disconnect', running)
+  $('server').readOnly = running
+  $('refresh').disabled = !online
+  $('pick').disabled = $('reset').disabled = running
+  $('localDot').className = 'dot ' + (!online || !allow ? '' : sharing ? 'green' : 'amber')
+  text('localState', [mac ? 'macOS' : 'Windows', state.chip, !allow ? '仅主控' : !online ? '连接后检查' + service : !sharing ? service + '未开启' : managed ? '远程管理已接管' : service + '已就绪'].filter(Boolean).join('  ·  '))
+  text('count',devices.length)
+  $('mode').disabled = !!call || pending
+  $('call').hidden = !call
+  if (call) {
+    text('current', (call.incoming ? '来自 ' : '连接到 ') + call.name)
+    text('route',call.route || '正在建立连接')
+    text('address',call.address || '')
+    $('reopen').hidden = !call.address
+    text('reopen',call.kind === 'openRDP' ? '打开远程桌面' : '打开屏幕共享')
+  }
+  renderDevices()
+  hint()
+}
+function resetCall() {
+  call = null
+  pending = false
+  window.endViewer?.()
+}
+function identity(file) {
+  text('identity', file || '认证方式 · 系统 SSH 配置')
+  $('settings').classList.toggle('chosen', !!file)
+}
+function receive({event, value:v}) {
+  switch (event) {
+    case 'config':
+      state.chip = v.chip
+      $('server').value = v.target || ''
+      $('allow').checked = !!v.allow
+      $('localIcon').setAttribute('href',mac ? '#monitor' : '#pc')
+      $('modes').hidden = !mac
+      if (!v.high) $('high')?.remove()
+      text('version',v.version)
+      text('machine',v.name)
+      identity(v.identity)
+      break
+    case 'identity': identity(v); break
+    case 'online':
+      Object.assign(state, {running:true,online:true,sharing:v.sharing,managed:v.managed,delay:v.delay,
+        devices:(v.devices || []).sort((a,b)=>a.Name.localeCompare(b.Name))})
+      break
+    case 'reconnect':
+    case 'left':
+      Object.assign(state,{running:event==='reconnect',online:false,devices:[],sharing:false,managed:false,leased:false})
+      resetCall()
+      break
+    case 'error':
+    case 'missing':
+      pending = false
+      return warn(String(v).slice(0,220),event === 'missing')
+    case 'lease': state.leased = v; break
+    case 'incoming': issue=''; pending=false; call={incoming:true,name:v}; break
+    case 'outgoing': pending=false; call={name:state.devices.find(d=>d.ID===v)?.Name || '远程设备'}; break
+    case 'route': if(call) call.route=v; break
+    case 'open':
+    case 'openRDP': if(call) Object.assign(call,{kind:event,address:v}); break
+    case 'viewer':
+      if (call) window.startViewer(v,call.name, message=>{send('stop');warn(message)})
+      break
+    case 'ended': resetCall(); break
+  }
+  render()
+}
+window.receive = receive
+$('settings').onclick = () => $('keys').showModal()
+$('closeKeys').onclick = () => $('keys').close()
+$('pick').onclick = () => { $('keys').close(); send('pick') }
+$('reset').onclick = () => send('reset')
+$('join').onclick = () => {
+  if (state.running) { send('leave'); return }
+  const target = $('server').value.trim()
+  if (!target) return warn('请填写 SSH 别名或地址。')
+  state.running = true
+  warn('')
+  send('join',{target,allow:$('allow').checked})
+}
+$('server').onkeydown = e => {if (e.key==='Enter' && !state.running) $('join').click()}
+$('allow').onchange = () => {send('allow',{allow:$('allow').checked});render()}
+$('refresh').onclick = () => {warn('');send('refresh')}
+$('mode').onchange = () => warn('')
+$('reopen').onclick = () => {warn('');send('show')}
+$('stop').onclick = () => {warn('');send('stop')}
+window.addEventListener('focus', () => {if(state.online && !call && $('allow').checked && !state.sharing) send('refresh')})
+for (const name of ['dragover','drop']) window.addEventListener(name,e=>e.preventDefault())
+if (mac) send('ready')
+else {
+  const events = new EventSource('events')
+  events.onmessage = e => receive(JSON.parse(e.data))
+  events.onerror = () => warn('与本地程序失去连接，请重新启动 ScreenMesh。')
+}
+</script>
+</html>

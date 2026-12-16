@@ -36,7 +36,7 @@ func (n *node) list() []DeviceInfo {
 			continue
 		}
 		c.SetDeadline(time.Now().Add(350 * time.Millisecond))
-		put(c, Message{Op: "info"})
+		put(c, Message{Op: "info", Self: DeviceInfo{Platform: n.self.Load().Platform}})
 		m, e := get(c)
 		c.Close()
 		if e == nil && m.Self.ID == id {
@@ -46,7 +46,7 @@ func (n *node) list() []DeviceInfo {
 	return result
 }
 func reject(c net.Conn, msg string) { put(c, Message{Error: msg}) }
-func (n *node) fromMac(c net.Conn) {
+func (n *node) fromClient(c net.Conn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	m, e := get(c)
@@ -60,7 +60,7 @@ func (n *node) fromMac(c net.Conn) {
 		s.Managed = m.Self.Managed
 		n.self.Store(&s)
 		put(c, Message{Devices: n.list()})
-	case "tcp", "udp", "stream":
+	case "tcp", "rdp", "udp", "stream":
 		if !validID.MatchString(m.Dest) || m.Dest == n.self.Load().ID {
 			reject(c, "无效设备")
 			return
@@ -86,12 +86,21 @@ func (n *node) fromPeer(c net.Conn) {
 	if e != nil {
 		return
 	}
+	host := *n.self.Load()
 	if m.Op == "info" {
-		put(c, Message{Self: *n.self.Load()})
+		// Old clients render every reachable computer as an Apple desktop.
+		if m.Self.Platform == "" && !host.mac() {
+			host.Sharing = false
+		}
+		put(c, Message{Self: host})
 		return
 	}
-	if !n.self.Load().Sharing || (m.Op != "tcp" && m.Op != "udp" && m.Op != "stream") {
-		reject(c, "对方未开启屏幕共享")
+	if !host.accepts(m.Self, m.Op) {
+		reject(c, "连接协议与设备系统不匹配")
+		return
+	}
+	if !host.Sharing {
+		reject(c, "对方未开启被控或远程桌面服务")
 		return
 	}
 	r := router{realtime: m.Op == "udp" && m.Slot > 0 && m.Self.Fresh && n.self.Load().Fresh}
@@ -132,7 +141,7 @@ func (n *node) fromPeer(c net.Conn) {
 		return
 	}
 	app.SetDeadline(time.Time{})
-	if m.Op == "tcp" {
+	if m.Op == "tcp" || m.Op == "rdp" {
 		copyBoth(app, c)
 		return
 	}
@@ -159,7 +168,7 @@ func main() {
 		return
 	}
 	m, e := get(intro)
-	if e != nil || m.Op != "join" || !validID.MatchString(m.Self.ID) {
+	if e != nil || m.Op != "join" || !validID.MatchString(m.Self.ID) || (!m.Self.mac() && m.Self.Platform != "windows") {
 		return
 	}
 	bind := "0.0.0.0"
@@ -201,6 +210,6 @@ func main() {
 		if e != nil {
 			return
 		}
-		go n.fromMac(c)
+		go n.fromClient(c)
 	}
 }

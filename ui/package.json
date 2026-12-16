@@ -1,0 +1,11 @@
+{
+  "name": "screenmesh-ui",
+  "private": true,
+  "dependencies": {
+    "@novnc/novnc": "1.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.0"
+  }
+}

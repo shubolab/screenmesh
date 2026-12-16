@@ -1,3 +1,5 @@
+//go:build darwin || windows
+
 package main
 
 import (
@@ -10,7 +12,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"net"
 	"os"
-	"os/exec"
+
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -35,18 +37,6 @@ func sshArgs(address string) ([]string, error) {
 		a = append(a, "-p", m[4])
 	}
 	return append(a, "--", m[1]+m[2]), nil
-}
-func askpass() {
-	msg := strings.Join(os.Args[1:], " ")
-	script := "on run argv\nset msg to item 1 of argv\nreturn text returned of (display dialog msg with title \"ScreenMesh · SSH 登录\" default answer \"\" with hidden answer buttons {\"取消\",\"登录\"} default button 2 cancel button 1)\nend run"
-	if os.Getenv("SSH_ASKPASS_PROMPT") == "confirm" || strings.Contains(msg, "yes/no") {
-		script = "on run argv\ndisplay dialog (item 1 of argv) with title \"ScreenMesh · 核对 SSH 主机指纹\" buttons {\"取消\",\"信任并连接\"} default button 1 cancel button 1\nreturn \"yes\"\nend run"
-	}
-	b, e := exec.Command("/usr/bin/osascript", "-e", script, "--", msg).Output()
-	if e != nil {
-		os.Exit(1)
-	}
-	os.Stdout.Write(b)
 }
 func bootstrap(dir string) (string, map[string][]byte, error) {
 	payload := map[string][]byte{}
@@ -89,12 +79,12 @@ exec "$bin"`
 	return "sh -c '" + strings.ReplaceAll(script, "'", "'\\''") + "'", payload, nil
 }
 func resolveSSH(ctx context.Context, args []string) (string, string, string) {
-	info, _ := exec.CommandContext(ctx, "/usr/bin/ssh", append([]string{"-G"}, args...)...).Output()
+	info, _ := sshCommand(ctx, append([]string{"-G"}, args...)...).Output()
 	fields := map[string]string{}
 	for _, line := range strings.Split(string(info), "\n") {
 		k, v, ok := strings.Cut(line, " ")
 		if ok {
-			fields[k] = v
+			fields[k] = strings.TrimSpace(v)
 		}
 	}
 	return fields["hostname"], fields["user"], fields["port"]
@@ -108,6 +98,9 @@ func openSSH(ctx context.Context, address, dir string) (*yamux.Session, string, 
 	if e != nil {
 		return nil, "", e
 	}
+	if _, err := os.Stat(sshPath); err != nil {
+		return nil, "", errors.New("请在系统的可选功能中安装 OpenSSH 客户端")
+	}
 	host, _, _ := resolveSSH(ctx, a)
 	if file := os.Getenv("SCREENMESH_SSH_IDENTITY"); file != "" {
 		a = append([]string{"-i", file, "-o", "IdentitiesOnly=yes"}, a...)
@@ -115,7 +108,7 @@ func openSSH(ctx context.Context, address, dir string) (*yamux.Session, string, 
 	if host == "" {
 		return nil, "", errors.New("无法解析 SSH 地址")
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/ssh", append(a, script)...)
+	cmd := sshCommand(ctx, append(a, script)...)
 	exe, _ := os.Executable()
 	cmd.Env = append(os.Environ(), "SSH_ASKPASS="+exe, "SSH_ASKPASS_REQUIRE=force", "SCREENMESH_ASKPASS=1")
 	cmd.Stderr = os.Stderr
