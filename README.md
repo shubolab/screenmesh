@@ -2,6 +2,14 @@
 
 通过一台 Linux 中转机，让不同网络中的 Mac 互相发现，并用 macOS 自带的「屏幕共享」远程操作。
 
+**[下载 macOS Universal 安装包](https://github.com/shubolab/screenmesh/releases/latest/download/ScreenMesh-macOS-Universal.dmg)** · [版本说明与 SHA-256 校验文件](https://github.com/shubolab/screenmesh/releases/latest)
+
+支持 macOS 13 及以上的 Intel 和 Apple 芯片 Mac。打开 DMG，将 ScreenMesh 拖入「应用程序」文件夹。当前版本使用本地临时签名，未经 Apple 公证。
+
+![ScreenMesh 主窗口，展示 SSH 中转机、在线 Mac 列表和两种转发模式](docs/images/screenmesh.png)
+
+*截图取自原生应用的预览窗口，设备和网络状态均为示例。*
+
 ScreenMesh 是一个用 SwiftUI、AppKit 和 Go 构建的 macOS Universal App。两台 Mac 使用同一个应用，分别通过 OpenSSH 登录同一个 Linux 账户。首次连接时，应用会自动上传适合该服务器架构的中转程序。无需在 Linux 上安装常驻服务，也无需向公网开放 VNC 端口。
 
 ## 快速开始
