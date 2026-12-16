@@ -65,6 +65,21 @@ open dist/ScreenMesh.app
 
 构建脚本将两个架构的 Linux 程序打包进应用，使用本地临时签名。构建产物位于 `dist/`，中间文件位于 `.build/`。
 
+## 发布
+
+将版本标签推送到 GitHub 即可发布。例如，在要发布的提交上执行
+
+```sh
+git tag v0.4.2
+git push origin v0.4.2
+```
+
+[GitHub Actions](https://github.com/shubolab/screenmesh/actions/workflows/release.yml) 会从标签读取版本号，运行 Go 测试，构建并挂载验证 Universal DMG，检查主程序和引擎的双架构及签名。全部通过后，工作流会创建 GitHub Release，附上 DMG 和 SHA-256 校验文件。
+
+支持 `v0.4.2` 和 `0.4.2` 格式。带后缀的标签（如 `v0.4.2-rc.1`）会发布为预发布版，保留现有稳定版下载链接。请为每次发布使用新标签。
+
+只想试打包时，在 Actions 页选择 **Run workflow**，可选填版本号。手动运行仅生成保留 7 天的构建产物。也可以在本机执行 `./build.sh` 后运行 `./scripts/package-dmg.sh`，在 `dist/` 下取回 DMG 和校验文件。
+
 ## 测试
 
 本地测试包含地址解析、虚拟网络端口限制和回环网络上的 UDP 转发。

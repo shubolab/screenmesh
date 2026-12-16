@@ -1,0 +1,54 @@
+#!/bin/bash
+# Package the signed output of build.sh, then verify the mounted, compressed image.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+app="$PWD/dist/ScreenMesh.app"
+name=ScreenMesh-macOS-Universal.dmg
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+codesign --verify --deep --strict "$app"
+tmp=$(mktemp -d "$PWD/.build/dmg.XXXXXXXX")
+volume="$tmp/volume"
+mkdir "$volume"
+attached=false
+cleanup() {
+  if [[ $attached == true ]]; then
+    hdiutil detach "$volume" || return 1
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+hdiutil create -size 64m -fs HFS+ -volname ScreenMesh "$tmp/staging.dmg"
+hdiutil attach "$tmp/staging.dmg" -nobrowse -noautoopen -mountpoint "$volume"
+attached=true
+ditto --noextattr --noqtn "$app" "$volume/ScreenMesh.app"
+ln -s /Applications "$volume/Applications"
+cp "$app/Contents/Resources/ScreenMesh.icns" "$volume/.VolumeIcon.icns"
+SetFile -a C "$volume"
+# Finder icon positions and window geometry from the v0.4.1 installer.
+cp scripts/dmg-layout.dsstore "$volume/.DS_Store"
+hdiutil detach "$volume"
+attached=false
+hdiutil convert "$tmp/staging.dmg" -format UDZO -imagekey zlib-level=9 -o "$tmp/$name"
+
+hdiutil verify "$tmp/$name"
+hdiutil attach "$tmp/$name" -readonly -nobrowse -noautoopen -mountpoint "$volume"
+attached=true
+contents="$volume/ScreenMesh.app/Contents"
+test "$(readlink "$volume/Applications")" = /Applications
+test "$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")" = "$version"
+codesign --verify --deep --strict --verbose=2 "$volume/ScreenMesh.app"
+for exe in MacOS/ScreenMesh Helpers/ScreenMeshEngine; do
+  archs=$(lipo -archs "$contents/$exe")
+  echo "$exe: $archs"
+  [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
+done
+for arch in arm64 amd64; do
+  gzip -t "$contents/Resources/node-$arch.gz"
+done
+hdiutil detach "$volume"
+attached=false
+(cd "$tmp" && shasum -a 256 "$name" > "$name.sha256")
+mv "$tmp/$name" "$tmp/$name.sha256" dist/
+(cd dist && shasum -a 256 -c "$name.sha256")

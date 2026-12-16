@@ -170,11 +170,13 @@ struct Diagram:View{
 }
 struct Panel:View{
     @ObservedObject var m:MeshModel
+    private let version = (Bundle.main.infoDictionary?["ScreenMeshVersion"] as? String)
+        ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
     init(model:MeshModel){m=model}
     var titleBar:some View{
         HStack(spacing:9){
             Text("ScreenMesh").font(.system(size:16,weight:.bold))
-            Text("0.4.1").font(.system(size:11,weight:.medium)).foregroundColor(slate)
+            Text(version).font(.system(size:11,weight:.medium)).foregroundColor(slate)
             Spacer()
             Circle().fill(m.online ? emerald:m.running ? .orange:Color.gray.opacity(0.6)).frame(width:8,height:8)
             Text(m.online ? "中转机在线   \(m.ping) ms" : m.running ? "正在连接":"未连接").font(.system(size:13)).foregroundColor(slate)
