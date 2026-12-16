@@ -11,10 +11,10 @@ import (
 	"fmt"
 	"github.com/hashicorp/yamux"
 	"golang.zx2c4.com/wireguard/tun"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,16 +25,20 @@ type command struct {
 	Allow  bool
 }
 type endpoint struct {
-	session    *yamux.Session
-	self       DeviceInfo
-	private    []byte
-	host       string
-	allow      atomic.Bool
-	sharing    atomic.Bool
-	mu         sync.Mutex
-	stop       context.CancelFunc
-	generation int
-	incoming   bool
+	session     *yamux.Session
+	self        DeviceInfo
+	private     []byte
+	host        string
+	allow       atomic.Bool
+	sharing     atomic.Bool
+	mu          sync.Mutex
+	stop        context.CancelFunc
+	generation  int
+	incoming    bool
+	active      context.Context
+	tcpPeer     string
+	connections int
+	pool        *interfacePool
 }
 
 var printMu sync.Mutex
@@ -50,17 +54,36 @@ func checkSharing() bool {
 	if e != nil {
 		return false
 	}
-	c.Close()
-	return true
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var hdr [12]byte
+	_, e = io.ReadFull(c, hdr[:])
+	return e == nil && bytes.HasPrefix(hdr[:], []byte("RFB "))
 }
-func (a *endpoint) begin(incoming bool) (context.Context, int) {
+func managedDesktop() bool {
+	d, e := os.ReadFile("/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd")
+	return e == nil && string(bytes.TrimSpace(d)) == "enabled"
+}
+func (a *endpoint) begin(incoming bool, tcpPeer string) (context.Context, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if incoming && !a.allow.Load() {
+		return nil, 0
+	}
 	if a.stop != nil {
+		// macOS can initiate another login while the previous negotiation
+		// is still open. Share the session only for the same TCP viewer.
+		if incoming && a.incoming && tcpPeer != "" && tcpPeer == a.tcpPeer && a.connections < desktopLimit {
+			a.connections++
+			return a.active, a.generation
+		}
 		return nil, 0
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	a.stop = stop
+	a.active = ctx
+	a.tcpPeer = tcpPeer
+	a.connections = 1
 	a.generation++
 	a.incoming = incoming
 	return ctx, a.generation
@@ -71,7 +94,14 @@ func (a *endpoint) end(gen int) {
 	if a.stop == nil || gen != 0 && gen != a.generation {
 		return
 	}
+	if gen != 0 && a.connections > 1 {
+		a.connections--
+		return
+	}
 	a.stop()
+	a.active = nil
+	a.connections = 0
+	a.tcpPeer = ""
 	a.stop = nil
 	a.incoming = false
 	emit("ended", true)
@@ -87,7 +117,11 @@ func (a *endpoint) incomingConn(c net.Conn) {
 		put(c, Message{Error: "对方未开启被控"})
 		return
 	}
-	ctx, gen := a.begin(true)
+	var tcpPeer string
+	if m.Op == "tcp" {
+		tcpPeer = m.Self.ID
+	}
+	ctx, gen := a.begin(true, tcpPeer)
 	if ctx == nil {
 		put(c, Message{Error: "对方正在连接其他设备"})
 		return
@@ -97,15 +131,23 @@ func (a *endpoint) incomingConn(c net.Conn) {
 	cancel := context.AfterFunc(ctx, func() { c.SetDeadline(time.Now()); c.Close() })
 	defer cancel()
 	emit("incoming", m.Self.Name)
+	if m.Op == "stream" {
+		a.runUDP(ctx, nil, c, m, "host")
+		return
+	}
 	if m.Op == "udp" {
-		t, e := requestInterface(ctx, "host")
+		if !m.Self.High || !m.Self.Fresh || m.Slot == 0 || m.Slot > 63 {
+			put(c, Message{Error: "请将主控端更新到新版 ScreenMesh，或改用兼容转发"})
+			return
+		}
+		if !a.self.High {
+			put(c, Message{Error: "对方不支持苹果高性能模式，请使用标准模式"})
+			return
+		}
+		t, e := a.pool.acquire(ctx, "host", m.Slot)
 		if e != nil {
 			emit("error", e.Error())
 			put(c, Message{Error: "对方取消了授权或接口创建失败"})
-			return
-		}
-		if put(c, Message{Op: "ok"}) != nil {
-			t.Close()
 			return
 		}
 		a.runUDP(ctx, t, c, m, "host")
@@ -126,67 +168,46 @@ func (a *endpoint) incomingConn(c net.Conn) {
 	emit("route", "兼容转发 · SSH")
 	copyBoth(c, local)
 }
-func (a *endpoint) runUDP(ctx context.Context, t tun.Device, c net.Conn, m Message, role string) {
-	b := newBind()
-	d, e := startTunnel(t, b, a.private, m.Self.Key, role)
-	if e != nil {
-		emit("error", e.Error())
-		return
-	}
-	defer d.Close()
-	l, e := b.attach(c, net.JoinHostPort(a.host, strconv.Itoa(m.Port)))
-	if e != nil {
-		emit("error", e.Error())
-		return
-	}
-	if role == "viewer" {
-		emit("open", virtualHost)
-	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	last := ""
-	for {
-		route := "UDP · 本端使用 SSH 备用通道"
-		if l.direct() {
-			route = "UDP · 本端直达中转机"
-		}
-		if route != last {
-			emit("route", route)
-			last = route
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-l.stop:
-			return
-		case <-ticker.C:
-		}
-	}
-}
 func (a *endpoint) connect(cmd command) {
-	ctx, gen := a.begin(false)
+	ctx, gen := a.begin(false, "")
 	if ctx == nil {
 		return
 	}
 	defer a.end(gen)
 	emit("outgoing", cmd.ID)
-	if cmd.Op == "udp" {
-		emit("route", "等待系统授权")
-		t, e := requestInterface(ctx, "viewer")
-		if e != nil {
-			emit("error", e.Error())
-			return
+	if cmd.Op == "udp" || cmd.Op == "stream" {
+		var slot byte
+		var t tun.Device
+		var e error
+		wait := 12 * time.Second
+		if cmd.Op == "udp" {
+			slot = nextSlot()
+			t, e = a.pool.acquire(ctx, "viewer", slot)
+			if e != nil {
+				if ctx.Err() == nil {
+					emit("error", e.Error())
+				}
+				return
+			}
+			wait = 145 * time.Second
+			emit("route", "等待对方授权")
+		} else {
+			emit("route", "正在协商 UDP 通道")
 		}
-		emit("route", "等待对方授权")
-		c, m, e := query(a.session, Message{Op: "udp", Dest: cmd.ID}, 145*time.Second)
+		c, m, e := queryContext(ctx, a.session, Message{Op: cmd.Op, Dest: cmd.ID, Slot: slot}, wait)
 		if e != nil {
-			t.Close()
-			emit("error", e.Error())
+			if t != nil {
+				t.Close()
+			}
+			if ctx.Err() == nil {
+				emit("error", e.Error())
+			}
 			return
 		}
 		defer c.Close()
-		if ctx.Err() != nil {
+		if slot != 0 && m.Slot != slot {
 			t.Close()
+			emit("error", "对方版本不兼容，请将两端都更新到 0.4.1")
 			return
 		}
 		a.runUDP(ctx, t, c, m, "viewer")
@@ -202,28 +223,13 @@ func (a *endpoint) connect(cmd command) {
 	defer cancel()
 	emit("route", "兼容转发 · SSH")
 	emit("open", ln.Addr().String())
-	for {
-		incoming, e := ln.Accept()
-		if e != nil {
-			return
-		}
-		remote, _, e := query(a.session, Message{Op: "tcp", Dest: cmd.ID}, 9*time.Second)
-		if e != nil {
-			incoming.Close()
-			emit("error", e.Error())
-			return
-		}
-		closeConn := context.AfterFunc(ctx, func() { incoming.Close(); remote.SetDeadline(time.Now()); remote.Close() })
-		copyBoth(incoming, remote)
-		closeConn()
-		if ctx.Err() != nil {
-			return
-		}
-		// Screen Sharing can make multiple successive connections, including
-		// a separate negotiation connection before the desktop session.
-	}
+	_ = serveDesktop(ctx, ln, func(ctx context.Context) (net.Conn, error) {
+		c, _, e := queryContext(ctx, a.session, Message{Op: "tcp", Dest: cmd.ID}, 9*time.Second)
+		return c, e
+	})
 }
 func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
+	a.self.Managed = managedDesktop()
 	a.self.Sharing = a.sharing.Load() && a.allow.Load()
 	intro, _, e := query(a.session, Message{Op: "join", Self: a.self}, 8*time.Second)
 	if e != nil {
@@ -244,6 +250,7 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 	defer ticker.Stop()
 	for {
 		self := a.self
+		self.Managed = managedDesktop()
 		self.Sharing = a.allow.Load() && a.sharing.Load()
 		start := time.Now()
 		c, m, e := query(a.session, Message{Op: "list", Self: self}, 6*time.Second)
@@ -251,7 +258,7 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 			return e
 		}
 		c.Close()
-		emit("online", map[string]any{"devices": m.Devices, "delay": time.Since(start).Milliseconds(), "sharing": a.sharing.Load()})
+		emit("online", map[string]any{"devices": m.Devices, "delay": time.Since(start).Milliseconds(), "sharing": a.sharing.Load(), "managed": self.Managed})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -260,6 +267,8 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 		case <-ticker.C:
 		case cmd := <-commands:
 			switch cmd.Op {
+			case "release":
+				go a.pool.releaseIdle()
 			case "refresh":
 				a.sharing.Store(checkSharing())
 			case "allow":
@@ -273,10 +282,11 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 					if incoming {
 						a.end(0)
 					}
+					go a.pool.releaseIdle()
 				}
 			case "stop":
 				a.end(0)
-			case "tcp", "udp":
+			case "tcp", "udp", "stream":
 				go a.connect(cmd)
 			}
 		}
@@ -313,7 +323,7 @@ func main() {
 		cancel()
 	}()
 	private, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	info := DeviceInfo{ID: hex.EncodeToString(private.PublicKey().Bytes()[:10]), Key: hex.EncodeToString(private.PublicKey().Bytes()), Name: os.Args[3], Chip: os.Args[4]}
+	info := DeviceInfo{ID: hex.EncodeToString(private.PublicKey().Bytes()[:10]), Key: hex.EncodeToString(private.PublicKey().Bytes()), Name: os.Args[3], Chip: os.Args[4], High: supportsHigh(), Stream: true, Fresh: true}
 	allow := os.Args[5] == "yes"
 	first := true
 	for ctx.Err() == nil {
@@ -322,10 +332,13 @@ func main() {
 			emit("error", e.Error())
 			return
 		}
-		a := &endpoint{session: session, self: info, private: private.Bytes(), host: host}
+		// A reconnect gets a new SSH session. Never carry an idle helper
+		// across this boundary, even when the SSH target stays the same.
+		a := &endpoint{pool: new(interfacePool), session: session, self: info, private: private.Bytes(), host: host}
 		a.sharing.Store(checkSharing())
 		a.allow.Store(allow)
 		err := a.loop(ctx, commands)
+		a.pool.close()
 		allow = a.allow.Load()
 		session.Close()
 		if ctx.Err() != nil {

@@ -23,7 +23,10 @@ const virtualViewer = "10.239.85.2"
 
 type frameStream struct {
 	io.ReadWriteCloser
-	mu sync.Mutex
+	mu                         sync.Mutex
+	realtime                   bool
+	sent, confirmed, discarded atomic.Uint64
+	received, reported         uint64
 }
 
 func (f *frameStream) send(p []byte) error {
@@ -37,6 +40,56 @@ func (f *frameStream) send(p []byte) error {
 	copy(buf[2:], p)
 	_, err := f.Write(buf[:len(p)+2])
 	return err
+}
+
+// SSH can buffer many seconds of realtime media before its underlying
+// writer blocks. Bound outstanding media per hop using consumption ACKs.
+// This is negotiated only by 0.4.1 high-performance endpoints. Standard
+// desktop traffic and native UDP take their normal paths.
+const liveWindow = 192 << 10
+
+func (f *frameStream) sendData(p []byte) (bool, error) {
+	if f.realtime {
+		limit := uint64(liveWindow)
+		// Reserve a little headroom for small input and handshake packets.
+		if len(p) <= 256 {
+			limit += 16 << 10
+		}
+		for {
+			prev := f.sent.Load()
+			if prev+uint64(len(p)) > f.confirmed.Load()+limit {
+				f.discarded.Add(1)
+				return false, nil
+			}
+			if f.sent.CompareAndSwap(prev, prev+uint64(len(p))) {
+				break
+			}
+		}
+	}
+	return true, f.send(p)
+}
+func (f *frameStream) consumed(n int) error {
+	if !f.realtime {
+		return nil
+	}
+	f.received += uint64(n)
+	if f.received-f.reported < 12<<10 {
+		return nil
+	}
+	f.reported = f.received
+	var b [9]byte
+	b[0] = 14
+	binary.BigEndian.PutUint64(b[1:], f.reported)
+	return f.send(b[:])
+}
+func (f *frameStream) ack(b []byte) {
+	if !f.realtime || len(b) != 9 || b[0] != 14 {
+		return
+	}
+	c := binary.BigEndian.Uint64(b[1:])
+	if c > f.confirmed.Load() && c <= f.sent.Load() {
+		f.confirmed.Store(c)
+	}
 }
 func (f *frameStream) read(p []byte) (int, error) {
 	if _, err := io.ReadFull(f, p[:2]); err != nil {
@@ -75,9 +128,10 @@ type peer struct {
 	pending, active atomic.Pointer[target]
 }
 type router struct {
-	sides [2]atomic.Pointer[peer]
-	udp   *net.UDPConn
-	v6    *net.UDPConn
+	realtime bool
+	sides    [2]atomic.Pointer[peer]
+	udp      *net.UDPConn
+	v6       *net.UDPConn
 }
 
 func (r *router) forward(i int, p []byte) {
@@ -94,11 +148,11 @@ func (r *router) forward(i int, p []byte) {
 			return
 		}
 	}
-	_ = other.frames.send(p)
+	_, _ = other.frames.sendData(p)
 }
 func (r *router) attach(i int, c net.Conn) {
 	defer c.Close()
-	x := &peer{frames: &frameStream{ReadWriteCloser: c}}
+	x := &peer{frames: &frameStream{ReadWriteCloser: c, realtime: r.realtime}}
 	rand.Read(x.secret[:])
 	if x.frames.send(x.secret[:]) != nil {
 		return
@@ -134,7 +188,12 @@ func (r *router) attach(i int, c net.Conn) {
 				b[0] = 12
 				x.frames.send(b)
 			}
+		} else if n == 9 && b[0] == 14 {
+			x.frames.ack(b)
 		} else if validData(b) {
+			if x.frames.consumed(n) != nil {
+				return
+			}
 			r.forward(i, b)
 		}
 	}

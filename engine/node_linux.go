@@ -57,6 +57,7 @@ func (n *node) fromMac(c net.Conn) {
 	case "list":
 		s := *n.self.Load()
 		s.Sharing = m.Self.Sharing
+		s.Managed = m.Self.Managed
 		n.self.Store(&s)
 		put(c, Message{Devices: n.list()})
 	case "tcp", "udp", "stream":
@@ -93,7 +94,7 @@ func (n *node) fromPeer(c net.Conn) {
 		reject(c, "对方未开启屏幕共享")
 		return
 	}
-	var r router
+	r := router{realtime: m.Op == "udp" && m.Slot > 0 && m.Self.Fresh && n.self.Load().Fresh}
 	if m.Op == "udp" || m.Op == "stream" {
 		if !n.busy.CompareAndSwap(false, true) {
 			reject(c, "已有 UDP 会话")
@@ -124,6 +125,7 @@ func (n *node) fromPeer(c net.Conn) {
 		return
 	}
 	response.Self = *n.self.Load()
+	response.Slot = m.Slot
 	response.Port = m.Port
 	response.IPv6 = m.IPv6
 	if put(c, response) != nil || response.Error != "" {

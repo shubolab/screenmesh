@@ -15,6 +15,10 @@ type DeviceInfo struct {
 	Name    string
 	Chip    string
 	Sharing bool
+	High    bool
+	Managed bool
+	Stream  bool
+	Fresh   bool
 	Key     string
 }
 type Message struct {
@@ -25,6 +29,7 @@ type Message struct {
 	Error   string
 	Port    int
 	IPv6    string
+	Slot    byte
 }
 type pipes struct {
 	io.Reader

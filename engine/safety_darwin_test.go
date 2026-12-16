@@ -45,3 +45,38 @@ func TestRestrictedVirtualNetwork(t *testing.T) {
 		t.Fatal("wrong destination")
 	}
 }
+
+func TestSinglePeerRetries(t *testing.T) {
+	a := new(endpoint)
+	a.allow.Store(true)
+	ctx, gen := a.begin(true, "one")
+	retry, gen2 := a.begin(true, "one")
+	if gen != gen2 || ctx == nil || ctx != retry {
+		t.Fatal("parallel connection to the same host failed")
+	}
+	for _, other := range []string{"two", ""} {
+		if otherCtx, _ := a.begin(true, other); otherCtx != nil {
+			t.Fatal("allowed another peer or mode during active session")
+		}
+	}
+	a.end(gen)
+	if ctx.Err() != nil {
+		t.Fatal("first close interrupted the retry")
+	}
+	a.end(gen2)
+	if ctx.Err() == nil {
+		t.Fatal("session was not released")
+	}
+	ctx, gen = a.begin(true, "next")
+	a.begin(true, "next")
+	a.end(0)
+	if ctx.Err() == nil {
+		t.Fatal("stop failed to cancel pending sockets")
+	}
+	current, _ := a.begin(false, "")
+	a.end(gen)
+	if current.Err() != nil {
+		t.Fatal("stale close affected a different call")
+	}
+	a.end(0)
+}

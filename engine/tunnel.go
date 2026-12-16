@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -52,8 +53,11 @@ func (l *link) send(b []byte) error {
 			}
 		}
 	}
-	l.sshTx.Add(uint64(len(b)))
-	return l.frames.send(b)
+	sent, err := l.frames.sendData(b)
+	if sent && err == nil {
+		l.sshTx.Add(uint64(len(b)))
+	}
+	return err
 }
 
 func (l *link) probes() {
@@ -69,15 +73,16 @@ func (l *link) probes() {
 				if good6(ap) {
 					b, _ := ap.MarshalBinary()
 					l.frames.send(append([]byte{10}, b...))
-					l.ping(1)
-					if !l.wait(125 * time.Millisecond) {
-						return
-					}
-					if !l.direct() {
+					// Either side may have signalled before the return path
+					// opened. Retry during setup, then keep a validated path.
+					for _, delay := range []time.Duration{125, 225, 340} {
+						if l.direct() {
+							break
+						}
 						l.ping(1)
-					}
-					if !l.wait(350 * time.Millisecond) {
-						return
+						if !l.wait(delay * time.Millisecond) {
+							return
+						}
 					}
 				}
 			}
@@ -139,6 +144,7 @@ func (l *link) receiveUDP(b *tunnelBind, idx int) {
 }
 
 type tunnelBind struct {
+	realtime bool
 	route    atomic.Pointer[link]
 	received chan []byte
 	mu       sync.Mutex
@@ -200,7 +206,8 @@ func (b *tunnelBind) accept(p []byte) {
 	}
 }
 func (b *tunnelBind) attach(channel net.Conn, endpoint string, v6 ...string) (*link, error) {
-	l := &link{frames: &frameStream{ReadWriteCloser: channel}, stop: make(chan struct{})}
+	l := &link{frames: &frameStream{ReadWriteCloser: channel, realtime: b.realtime}, stop: make(chan struct{})}
+	l.other.Store(-1)
 	channel.SetReadDeadline(time.Now().Add(10 * time.Second))
 	n, err := l.frames.read(l.secret[:])
 	channel.SetReadDeadline(time.Time{})
@@ -247,13 +254,20 @@ func (b *tunnelBind) attach(channel net.Conn, endpoint string, v6 ...string) (*l
 			case n == 9 && data[0] == 12:
 				seq := binary.BigEndian.Uint64(data[1:9])
 				idx := int32(seq & 1)
-				if seq>>1 == l.seq.Load() && l.paths[idx] != nil {
+				// The server confirms the exact signed return probe over
+				// this ordered SSH channel. A retry can already be in flight.
+				if latest := l.seq.Load(); seq>>1 <= latest && latest-(seq>>1) <= 1 && l.paths[idx] != nil {
 					l.chosen.Store(idx)
 					l.lastAck.Store(time.Now().UnixNano())
 				}
 			case n == 2 && data[0] == 13:
 				l.other.Store(int32(data[1]))
+			case n == 9 && data[0] == 14:
+				l.frames.ack(data[:n])
 			case validData(data[:n]):
+				if l.frames.consumed(n) != nil {
+					return
+				}
 				l.sshRx.Add(uint64(n))
 				b.accept(data[:n])
 			}
@@ -287,6 +301,29 @@ func allowed(p []byte, src, dst [4]byte, host bool) bool {
 	}
 	return false
 }
+
+// Only screen-sharing traffic should enter the tunnel. Local services
+// may otherwise try to discover devices on a newly created interface.
+func (t *restricted) Read(bufs [][]byte, sizes []int, off int) (int, error) {
+	for {
+		count, e := t.Device.Read(bufs, sizes, off)
+		passed := 0
+		for i := 0; i < count; i++ {
+			pkt := bufs[i][off : off+sizes[i]]
+			if !allowed(pkt, t.local, t.remote, !t.host) {
+				continue
+			}
+			if passed != i {
+				copy(bufs[passed][off:], pkt)
+				sizes[passed] = len(pkt)
+			}
+			passed++
+		}
+		if passed > 0 || e != nil || count == 0 {
+			return passed, e
+		}
+	}
+}
 func (t *restricted) Write(bufs [][]byte, off int) (int, error) {
 	for i, v := range bufs {
 		if len(v) > off && allowed(v[off:], t.remote, t.local, t.host) {
@@ -303,13 +340,34 @@ func ips(role string) (string, string) {
 	}
 	return virtualViewer, virtualHost
 }
+
+// The system may keep a media socket alive for minutes after the viewer
+// disconnects. New calls use another /30 so old media stays out of them.
+var slotBase = func() uint32 { var b [1]byte; rand.Read(b[:]); return uint32(b[0]) }()
+var slotCounter atomic.Uint32
+
+func nextSlot() byte { return byte((slotBase+slotCounter.Add(1))%63) + 1 }
+func slotIPs(role string, slot byte) (string, string) {
+	if slot == 0 {
+		return ips(role)
+	}
+	first := int(slot)*4 + 1
+	host, viewer := fmt.Sprintf("10.239.85.%d", first), fmt.Sprintf("10.239.85.%d", first+1)
+	if role == "host" {
+		return host, viewer
+	}
+	return viewer, host
+}
 func startTunnel(t tun.Device, b *tunnelBind, private []byte, remoteKey, role string) (*device.Device, error) {
+	return startTunnelSlot(t, b, private, remoteKey, role, 0)
+}
+func startTunnelSlot(t tun.Device, b *tunnelBind, private []byte, remoteKey, role string, slot byte) (*device.Device, error) {
 	remote, err := hex.DecodeString(remoteKey)
 	if err != nil || len(remote) != 32 {
 		t.Close()
 		return nil, fmt.Errorf("无效的设备公钥")
 	}
-	local, peer := ips(role)
+	local, peer := slotIPs(role, slot)
 	iface := &restricted{t, netip.MustParseAddr(local).As4(), netip.MustParseAddr(peer).As4(), role == "host"}
 	d := device.NewDevice(iface, b, device.NewLogger(device.LogLevelError, role))
 	config := fmt.Sprintf("private_key=%x\npublic_key=%x\nallowed_ip=%s/32\nendpoint=127.0.0.1:65526\npersistent_keepalive_interval=0\n", private, remote, peer)

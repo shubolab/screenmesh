@@ -5,8 +5,8 @@
 <key>CFBundleExecutable</key><string>ScreenMesh</string>
 <key>CFBundleName</key><string>ScreenMesh</string>
 <key>CFBundleIdentifier</key><string>com.github.shubolab.ScreenMesh</string>
-<key>CFBundleVersion</key><string>3</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>ScreenMesh</string>
 <key>NSHighResolutionCapable</key><true/>

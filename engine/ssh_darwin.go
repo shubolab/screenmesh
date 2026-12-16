@@ -165,11 +165,16 @@ func openSSH(ctx context.Context, address, dir string) (*yamux.Session, string, 
 	return nil, "", errors.New("中转机初始化异常")
 }
 func query(s *yamux.Session, q Message, limit time.Duration) (net.Conn, Message, error) {
+	return queryContext(context.Background(), s, q, limit)
+}
+func queryContext(ctx context.Context, s *yamux.Session, q Message, limit time.Duration) (net.Conn, Message, error) {
 	c, e := s.Open()
 	if e != nil {
 		return nil, Message{}, e
 	}
 	c.SetDeadline(time.Now().Add(limit))
+	stop := context.AfterFunc(ctx, func() { c.SetDeadline(time.Now()); c.Close() })
+	defer stop()
 	if e := put(c, q); e != nil {
 		c.Close()
 		return nil, Message{}, e

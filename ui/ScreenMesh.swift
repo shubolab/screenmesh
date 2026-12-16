@@ -14,6 +14,10 @@ struct MacPeer:Identifiable {
     let name:String
     let chip:String
     let sharing:Bool
+    let high:Bool
+    let managed:Bool
+    let stream:Bool
+    let fresh:Bool
 }
 final class MeshModel:ObservableObject{
     @Published var server=UserDefaults.standard.string(forKey:"target") ?? "homelab"
@@ -21,11 +25,20 @@ final class MeshModel:ObservableObject{
     @Published var allow=UserDefaults.standard.object(forKey:"allow") as? Bool ?? true
     @Published var pop=false
     @Published var udp=false
+    @Published var high=false
+    @Published var leased=false
+    static var supportsHigh:Bool {
+        #if arch(arm64)
+        if #available(macOS 14.0, *) {return true}
+        #endif
+        return false
+    }
     @Published var running=false
     @Published var online=false
     @Published var ping=0
     @Published var issue=""
     @Published var sharing=false
+    @Published var managed=false
     @Published var peers:[MacPeer]=[]
     @Published var current=""
     @Published var route=""
@@ -66,20 +79,22 @@ final class MeshModel:ObservableObject{
         switch k {
         case "online":
             guard let obj=e["value"] as? [String:Any] else{return}
-            online=true;sharing=obj["sharing"] as? Bool ?? false
+            online=true;managed=obj["managed"] as? Bool ?? false;sharing=obj["sharing"] as? Bool ?? false
             ping=obj["delay"] as? Int ?? 0
             peers=(obj["devices"] as? [[String:Any]] ?? []).compactMap{d in
                 guard let id=d["ID"] as? String,let name=d["Name"] as? String else{return nil}
-                return MacPeer(id:id,name:name,chip:d["Chip"] as? String ?? "",sharing:d["Sharing"] as? Bool ?? false)
+                return MacPeer(id:id,name:name,chip:d["Chip"] as? String ?? "",sharing:d["Sharing"] as? Bool ?? false,high:d["High"] as? Bool ?? false,managed:d["Managed"] as? Bool ?? false,stream:d["Stream"] as? Bool ?? false,fresh:d["Fresh"] as? Bool ?? false)
             }.sorted{$0.name<$1.name}
             UserDefaults.standard.set(server,forKey:"target")
             UserDefaults.standard.set(identity,forKey:"identity")
         case "reconnect":online=false;resetCall();peers=[]
         case "error":issue=String(s.prefix(145))
         case "open":url=s;show()
-        case "incoming":current=s;incoming=true;route="正在建立连接"
+        case "incoming":
+            if !incoming || current != s {issue="";current=s;incoming=true;route="正在建立连接"}
         case "outgoing":current=peers.first{$0.id==s}?.name ?? "远程 Mac";incoming=false
         case "route":route=s
+        case "lease":leased=e["value"] as? Bool ?? false
         case "ended":resetCall()
         default:break
         }
@@ -130,7 +145,7 @@ final class MeshModel:ObservableObject{
     func leave(){
         active=nil
         try? pipe?.fileHandleForWriting.close()
-        pipe=nil;running=false;online=false;ping=0;peers=[];sharing=false;resetCall()
+        pipe=nil;leased=false;running=false;online=false;ping=0;peers=[];sharing=false;resetCall()
     }
     func shutdown(){leave()}
 }
@@ -159,6 +174,7 @@ struct Panel:View{
     var titleBar:some View{
         HStack(spacing:9){
             Text("ScreenMesh").font(.system(size:16,weight:.bold))
+            Text("0.4.1").font(.system(size:11,weight:.medium)).foregroundColor(slate)
             Spacer()
             Circle().fill(m.online ? emerald:m.running ? .orange:Color.gray.opacity(0.6)).frame(width:8,height:8)
             Text(m.online ? "中转机在线   \(m.ping) ms" : m.running ? "正在连接":"未连接").font(.system(size:13)).foregroundColor(slate)
@@ -210,7 +226,7 @@ struct Panel:View{
                 HStack(spacing:9){
                     Text(MeshModel.chip)
                     Text("·")
-                    if m.online && m.sharing{Text(m.allow ? "屏幕共享已开启":"被控已暂停")}
+                    if m.online && m.sharing{Text(m.allow ? (m.managed ? "远程管理已开启":"屏幕共享服务在线"):"被控已暂停")}
                     else{Button("系统屏幕共享设置 ↗"){settings()}.foregroundColor(blue)}
                 }.font(.system(size:12)).foregroundColor(slate)
             }
@@ -227,6 +243,12 @@ struct Panel:View{
             Text(String(m.peers.count)).font(.system(size:12,weight:.medium)).padding(.horizontal,7).padding(.vertical,2).foregroundColor(slate).background(line.opacity(0.6)).cornerRadius(6)
             Button{m.send("refresh")}label:{Image(systemName:"arrow.clockwise").foregroundColor(slate).frame(width:26,height:26)}.help("刷新设备和本机共享状态").disabled(!m.online)
             Spacer()
+            if m.udp && MeshModel.supportsHigh {
+                Toggle("苹果高性能（实验性）",isOn:$m.high).toggleStyle(.checkbox).tint(blue)
+                    .font(.system(size:13)).foregroundColor(slate).disabled(!m.current.isEmpty)
+                    .help("首次使用需双方授权临时网卡。退出或断开中转机后授权结束。")
+                    .padding(.trailing,6)
+            }
             HStack(spacing:3){
                 ForEach([false,true],id:\.self){u in
                     Button{m.udp=u;m.issue=""}label:{
@@ -253,13 +275,28 @@ struct Panel:View{
                 Text(device.name).font(.system(size:15,weight:.semibold)).lineLimit(1)
                 HStack(spacing:6){
                     Circle().fill(device.sharing ? emerald:.orange).frame(width:7,height:7)
-                    Text(device.sharing ? "可连接" : "未允许被控")
+                    Text(device.sharing ? (device.managed ? "远程管理 · 请确认权限" : "共享服务在线") : "未允许被控")
                     Text("·  "+device.chip)
                     Text("·  "+String(device.id.suffix(5)).uppercased())
                 }.font(.system(size:12)).foregroundColor(slate)
             }
             Spacer()
-            Button{m.issue="";m.send(m.udp ? "udp":"tcp",id:device.id)}label:{
+            Button{
+                if m.udp && !device.stream {
+                    m.issue="对方是旧版 ScreenMesh。请将两端都更新至 0.4 或更新版本，或使用兼容转发。"
+                    return
+                }
+                if m.udp && m.high && !device.fresh {
+                    m.issue="避免旧视频占用下一次连接，请先将另一台 Mac 的 ScreenMesh 更新到 0.4.1。"
+                    return
+                }
+                if m.udp && m.high && !device.high {
+                    m.issue="这台设备不支持苹果高性能模式，请取消勾选后使用标准屏幕共享。"
+                    return
+                }
+                m.issue=""
+                m.send(m.udp ? (m.high ? "udp":"stream"):"tcp",id:device.id)
+            }label:{
                 Text("远程控制").font(.system(size:14,weight:.semibold)).foregroundColor(.white).frame(width:108,height:36)
                     .background(device.sharing ? blue:slate.opacity(0.38)).cornerRadius(8)
             }.disabled(!device.sharing || !m.current.isEmpty)
@@ -281,10 +318,32 @@ struct Panel:View{
         HStack(spacing:9){
             Image(systemName:m.issue.isEmpty ? "info.circle":"exclamationmark.triangle")
             if !m.issue.isEmpty {Text(m.issue).lineLimit(2).help(m.issue);Spacer();Button("关闭"){m.issue=""}}
+            else if m.online && m.leased && m.current.isEmpty {
+                Text("临时网卡已关闭。同一方向重连可复用授权，空闲 10 分钟后自动结束。")
+                Spacer();Button("结束授权"){m.send("release")}.foregroundColor(blue)
+            }
+            else if m.online && !m.current.isEmpty && m.route.contains("SSH 备用"){
+                Text("部分流量正在走 SSH。若画面卡顿，请使用单屏、较低的实际分辨率，或切换至标准模式。")
+                Spacer()
+            }
+            else if m.udp && m.high && m.current.isEmpty {
+                Text("首次连接需双方授权临时网卡。同方向重连可复用授权，空闲 10 分钟后自动结束。")
+                Spacer()
+            }
+            else if m.online && m.managed && m.allow && (m.current.isEmpty || m.incoming) {
+                Text("本机由「远程管理」接管。请给登录用户授予「观察」和「控制」权限，或改用「屏幕共享」。")
+                Spacer();Button("打开设置"){settings()}.foregroundColor(blue)
+            }
             else if m.online && !m.sharing && m.allow{
                 Text("本机尚未开启屏幕共享。开启后点击设备列表的刷新按钮。");Spacer();Button("打开设置"){settings()}.foregroundColor(blue)
             }else{
-                Text(m.udp ? "UDP 模式需双方授权临时网络接口。公网 UDP 受限时自动通过 SSH 转发数据报。" : "兼容模式使用系统屏幕共享。登录远程 Mac 时请选择「标准」。")
+                if m.udp && m.high {
+                    Text("需两台 Apple 芯片 Mac 搭载 macOS 14 或更高版本。双方授权临时网卡后，在屏幕共享中选「高性能」。")
+                } else if m.udp {
+                    Text("屏幕共享请选择「标准」。优先使用加密 UDP，网络受限时自动切换到 SSH。")
+                } else {
+                    Text("兼容模式请选择「标准」。登录时使用被控 Mac 的账户和密码。")
+                }
                 Spacer()
             }
         }.font(.system(size:13)).foregroundColor(m.issue.isEmpty ? slate:.red).frame(height:54)
@@ -317,6 +376,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate{
     func applicationDidFinishLaunching(_ note:Notification){
         let menu=NSMenu();let root=NSMenuItem();menu.addItem(root);let sub=NSMenu()
         sub.addItem(withTitle:"退出 ScreenMesh",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q");root.submenu=sub;NSApp.mainMenu=menu
+        let editRoot=NSMenuItem();menu.addItem(editRoot)
+        let edit=NSMenu(title:"编辑")
+        edit.addItem(withTitle:"撤销",action:Selector(("undo:")),keyEquivalent:"z")
+        edit.addItem(withTitle:"剪切",action:#selector(NSText.cut(_:)),keyEquivalent:"x")
+        edit.addItem(withTitle:"拷贝",action:#selector(NSText.copy(_:)),keyEquivalent:"c")
+        edit.addItem(withTitle:"粘贴",action:#selector(NSText.paste(_:)),keyEquivalent:"v")
+        edit.addItem(withTitle:"全选",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a")
+        editRoot.submenu=edit
         let view=NSHostingView(rootView:Panel(model:model))
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:920,height:668),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title="ScreenMesh";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true;window.isMovableByWindowBackground=true
@@ -335,6 +402,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate{
             }
         }
         #endif
+    }
+    func applicationDidBecomeActive(_ notification:Notification){
+        if model.online && model.current.isEmpty && model.allow && !model.sharing { model.send("refresh") }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
     func applicationWillTerminate(_ notification:Notification){model.shutdown()}
