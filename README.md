@@ -2,8 +2,14 @@
 
 ScreenMesh 通过自建的 Linux SSH 中转机，把不同网络里的 Windows 电脑和 Mac 放进同一张设备列表。连接 Windows 时自动使用 **RDP**，连接 Mac 时使用系统自带的 **屏幕共享**。
 
-- **[Windows 和 macOS 跨平台预览版](https://github.com/vibecodingworks/screenmesh/releases/tag/v0.5.0-rc.1)** · 两端都安装 `v0.5.0-rc.1`，使用同一台 Linux 中转机的同一个 SSH 账户。Windows 和 Mac 都能发起连接。从 Mac 连接 Windows 需要安装微软的 Windows App。Windows 家庭版只能发起连接。[查看跨平台安装与连接说明](https://github.com/vibecodingworks/screenmesh/blob/v0.5.0-rc.1/README.md)
-- **[macOS 稳定版](https://github.com/vibecodingworks/screenmesh/releases/latest)** · 适用于两台 Mac 之间的屏幕共享。[下载 Universal DMG](https://github.com/vibecodingworks/screenmesh/releases/latest/download/ScreenMesh-macOS-Universal.dmg)
+| 版本 | Windows x64 | macOS 通用版 |
+| --- | --- | --- |
+| 跨平台预览版 | [下载 EXE](https://vibecodingworks.github.io/.github/?latest=screenmesh/windows-x64-preview) | [下载 DMG](https://vibecodingworks.github.io/.github/?latest=screenmesh/macos-preview) |
+| macOS 稳定版 | — | [下载 DMG](https://github.com/vibecodingworks/screenmesh/releases/latest/download/ScreenMesh-macOS-Universal.dmg) |
+
+跨平台连接时，两端请安装**同一版本的预览版**，使用同一台 Linux 中转机的同一个 SSH 账户。Windows 和 Mac 都能发起连接。从 Mac 连接 Windows 需要安装微软的 Windows App。Windows 家庭版只能发起连接。两台 Mac 之间的屏幕共享可以使用稳定版。
+
+[跨平台安装与连接说明](https://github.com/vibecodingworks/screenmesh/blob/v0.5.0-rc.1/README.md) · [发布记录与校验和](https://github.com/vibecodingworks/screenmesh/releases)
 
 ![ScreenMesh 跨平台预览版的设备列表，同时显示 Windows 的「连接 RDP」和 Mac 的「远程控制」](https://raw.githubusercontent.com/vibecodingworks/screenmesh/v0.5.0-rc.1/docs/images/screenmesh.png)
 
