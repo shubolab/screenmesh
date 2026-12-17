@@ -1,14 +1,19 @@
 # ScreenMesh
 
-通过一台 Linux 中转机，让不同网络中的 Mac 互相发现，并用 macOS 自带的「屏幕共享」远程操作。
+ScreenMesh 通过自建的 Linux SSH 中转机，把不同网络里的 Windows 电脑和 Mac 放进同一张设备列表。连接 Windows 时自动使用 **RDP**，连接 Mac 时使用系统自带的 **屏幕共享**。
 
-**[下载 macOS Universal 安装包](https://github.com/shubolab/screenmesh/releases/latest/download/ScreenMesh-macOS-Universal.dmg)** · [版本说明与 SHA-256 校验文件](https://github.com/shubolab/screenmesh/releases/latest)
+- **[Windows 和 macOS 跨平台预览版](https://github.com/vibecodingworks/screenmesh/releases/tag/v0.5.0-rc.1)** · 两端都安装 `v0.5.0-rc.1`，使用同一台 Linux 中转机的同一个 SSH 账户。Windows 和 Mac 都能发起连接。从 Mac 连接 Windows 需要安装微软的 Windows App。Windows 家庭版只能发起连接。[查看跨平台安装与连接说明](https://github.com/vibecodingworks/screenmesh/blob/v0.5.0-rc.1/README.md)
+- **[macOS 稳定版](https://github.com/vibecodingworks/screenmesh/releases/latest)** · 适用于两台 Mac 之间的屏幕共享。[下载 Universal DMG](https://github.com/vibecodingworks/screenmesh/releases/latest/download/ScreenMesh-macOS-Universal.dmg)
+
+![ScreenMesh 跨平台预览版的设备列表，同时显示 Windows 的「连接 RDP」和 Mac 的「远程控制」](https://raw.githubusercontent.com/vibecodingworks/screenmesh/v0.5.0-rc.1/docs/images/screenmesh.png)
+
+*跨平台预览版使用示例设备和网络数据。*
+
+## macOS 稳定版使用说明
 
 支持 macOS 13 及以上的 Intel 和 Apple 芯片 Mac。打开 DMG，将 ScreenMesh 拖入「应用程序」文件夹。当前版本使用本地临时签名，未经 Apple 公证。
 
-![ScreenMesh 主窗口，展示 SSH 中转机、在线 Mac 列表和两种转发模式](docs/images/screenmesh.png)
-
-*截图取自原生应用的预览窗口，设备和网络状态均为示例。*
+[查看 macOS 稳定版界面截图](docs/images/screenmesh.png)（设备和网络状态均为示例）。
 
 ScreenMesh 是一个用 SwiftUI、AppKit 和 Go 构建的 macOS Universal App。两台 Mac 使用同一个应用，分别通过 OpenSSH 登录同一个 Linux 账户。首次连接时，应用会自动上传适合该服务器架构的中转程序。无需在 Linux 上安装常驻服务，也无需向公网开放 VNC 端口。
 
@@ -57,7 +62,7 @@ ScreenMesh 是一个用 SwiftUI、AppKit 和 Go 构建的 macOS Universal App。
 在 Mac 上安装 Apple 命令行工具、支持 Intel 和 Apple 芯片的 macOS SDK，以及 Go 1.27.3 工具链。
 
 ```sh
-git clone https://github.com/shubolab/screenmesh.git
+git clone https://github.com/vibecodingworks/screenmesh.git
 cd screenmesh
 ./build.sh
 open dist/ScreenMesh.app
@@ -74,7 +79,7 @@ git tag v0.4.2
 git push origin v0.4.2
 ```
 
-[GitHub Actions](https://github.com/shubolab/screenmesh/actions/workflows/release.yml) 会从标签读取版本号，运行 Go 测试，构建并挂载验证 Universal DMG，检查主程序和引擎的双架构及签名。全部通过后，工作流会创建 GitHub Release，附上 DMG 和 SHA-256 校验文件。
+[GitHub Actions](https://github.com/vibecodingworks/screenmesh/actions/workflows/release.yml) 会从标签读取版本号，运行 Go 测试，构建并挂载验证 Universal DMG，检查主程序和引擎的双架构及签名。全部通过后，工作流会创建 GitHub Release，附上 DMG 和 SHA-256 校验文件。
 
 支持 `v0.4.2` 和 `0.4.2` 格式。带后缀的标签（如 `v0.4.2-rc.1`）会发布为预发布版，保留现有稳定版下载链接。请为每次发布使用新标签。
 
