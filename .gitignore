@@ -13,6 +13,11 @@ xcuserdata/
 *.screenmesh
 *.pem
 *.key
+*.p12
+*.pfx
+*.p8
+*.keychain
+*.keychain-db
 .env
 .env.*
 *.local

@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -26,6 +27,70 @@ type command struct {
 	Op, ID string
 	Allow  bool
 }
+
+// Sharing permission belongs to the app, while desktop actions belong only
+// to the current SSH session. A change during backoff must apply before join.
+type peerInput struct {
+	allow   atomic.Bool
+	mu      sync.Mutex
+	pending pendingCommands
+	changed chan struct{}
+}
+
+type pendingCommands struct {
+	stop, release, refresh bool
+	desktop                command
+}
+
+func newPeerInput(allow bool) *peerInput {
+	in := &peerInput{changed: make(chan struct{}, 1)}
+	in.allow.Store(allow)
+	return in
+}
+
+func (in *peerInput) drain() pendingCommands {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	select {
+	case <-in.changed:
+	default:
+	}
+	pending := in.pending
+	in.pending = pendingCommands{}
+	return pending
+}
+
+func (in *peerInput) read(r io.Reader) {
+	scan := bufio.NewScanner(r)
+	for scan.Scan() {
+		var c command
+		if json.Unmarshal(bytes.TrimSpace(scan.Bytes()), &c) != nil {
+			continue
+		}
+		// Coalesce repeated requests without blocking detection of stdin
+		// EOF. A reconnect drains all old actions under the same lock.
+		in.mu.Lock()
+		switch c.Op {
+		case "allow":
+			in.allow.Store(c.Allow)
+		case "release":
+			in.pending.release = true
+		case "refresh":
+			in.pending.refresh = true
+		case "stop":
+			in.pending.stop = true
+			in.pending.desktop = command{}
+		case "tcp", "rdp", "udp", "stream":
+			in.pending.desktop = c
+		}
+		select {
+		case in.changed <- struct{}{}:
+		default:
+		}
+		in.mu.Unlock()
+	}
+}
+
 type endpoint struct {
 	session     *yamux.Session
 	self        DeviceInfo
@@ -166,7 +231,7 @@ func (a *endpoint) connect(cmd command, devices []DeviceInfo) {
 	case cmd.Op == "udp" && (!a.self.High || !target.High || !target.Fresh):
 		emit("error", "双方需使用支持高性能模式的新版 Mac 客户端")
 	case cmd.Op == "stream" && !target.Stream:
-		emit("error", "请更新对方客户端或选择兼容转发")
+		emit("error", "对方不支持此通道，请改用标准模式")
 	default:
 		go a.forward(ctx, gen, cmd)
 		return
@@ -213,15 +278,45 @@ func (a *endpoint) serveProxy(ctx context.Context, ln net.Listener, cmd command)
 		return c, e
 	})
 }
-func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
+func (a *endpoint) syncPermission(in *peerInput) {
+	allow := in.allow.Load()
+	if a.allow.Swap(allow) == allow {
+		return
+	}
+	if allow {
+		a.sharing.Store(checkSharing())
+		return
+	}
+	a.sharing.Store(false)
+	a.mu.Lock()
+	incoming := a.incoming
+	a.mu.Unlock()
+	if incoming {
+		a.end(0)
+	}
+	go a.pool.releaseIdle()
+}
+
+// Only an explicit rejection from the relay is terminal. A transport error
+// during join or the first list still warrants another connection attempt.
+func (a *endpoint) loop(ctx context.Context, in *peerInput) (online bool, rejected error) {
+	// Never replay a desktop action from the previous connection.
+	in.drain()
+	a.syncPermission(in)
 	a.self.Managed = managedDesktop()
-	a.self.Sharing = a.sharing.Load() && a.allow.Load()
-	intro, _, e := query(a.session, Message{Op: "join", Self: a.self}, 8*time.Second)
+	a.self.Sharing = a.sharing.Load() && in.allow.Load()
+	intro, response, e := queryContext(ctx, a.session, Message{Op: "join", Self: a.self}, 8*time.Second)
 	if e != nil {
-		return e
+		if response.Error != "" {
+			return false, e
+		}
+		return false, nil
 	}
 	intro.Close()
-	defer a.end(0)
+	defer func() {
+		a.allow.Store(false)
+		a.end(0)
+	}()
 	go func() {
 		for {
 			c, e := a.session.Accept()
@@ -234,46 +329,37 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for {
+		a.syncPermission(in)
 		self := a.self
 		self.Managed = managedDesktop()
 		self.Sharing = a.allow.Load() && a.sharing.Load()
 		start := time.Now()
-		c, m, e := query(a.session, Message{Op: "list", Self: self}, 6*time.Second)
+		c, m, e := queryContext(ctx, a.session, Message{Op: "list", Self: self}, 6*time.Second)
 		if e != nil {
-			return e
+			return online, nil
 		}
 		c.Close()
+		online = true
 		emit("online", map[string]any{"devices": m.Devices, "delay": time.Since(start).Milliseconds(), "sharing": a.sharing.Load(), "managed": self.Managed})
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return online, nil
 		case <-a.session.CloseChan():
-			return net.ErrClosed
+			return online, nil
 		case <-ticker.C:
-		case cmd := <-commands:
-			switch cmd.Op {
-			case "release":
-				go a.pool.releaseIdle()
-			case "refresh":
-				a.sharing.Store(a.allow.Load() && checkSharing())
-			case "allow":
-				a.allow.Store(cmd.Allow)
-				if cmd.Allow {
-					a.sharing.Store(checkSharing())
-				} else {
-					a.sharing.Store(false)
-					a.mu.Lock()
-					incoming := a.incoming
-					a.mu.Unlock()
-					if incoming {
-						a.end(0)
-					}
-					go a.pool.releaseIdle()
-				}
-			case "stop":
+		case <-in.changed:
+			pending := in.drain()
+			if pending.stop {
 				a.end(0)
-			case "tcp", "rdp", "udp", "stream":
-				a.connect(cmd, m.Devices)
+			}
+			if pending.release {
+				go a.pool.releaseIdle()
+			}
+			if pending.refresh {
+				a.sharing.Store(a.allow.Load() && checkSharing())
+			}
+			if pending.desktop.Op != "" {
+				a.connect(pending.desktop, m.Devices)
 			}
 		}
 	}
@@ -281,6 +367,10 @@ func (a *endpoint) loop(ctx context.Context, commands <-chan command) error {
 func main() {
 	if os.Getenv("SCREENMESH_ASKPASS") == "1" {
 		askpass()
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "check-update" {
+		_ = json.NewEncoder(os.Stdout).Encode(checkUpdate(os.Args[2], nil))
 		return
 	}
 	if len(os.Args) == 4 && os.Args[1] == "setup" {
@@ -297,16 +387,10 @@ func main() {
 	dir := filepath.Join(filepath.Dir(exe), "../Resources")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	commands := make(chan command, 10)
+	in := newPeerInput(os.Args[5] == "yes")
 	go func() {
-		scan := bufio.NewScanner(os.Stdin)
-		for scan.Scan() {
-			var c command
-			if json.Unmarshal(bytes.TrimSpace(scan.Bytes()), &c) == nil {
-				commands <- c
-			}
-		}
-		cancel()
+		defer cancel()
+		in.read(os.Stdin)
 	}()
 	private, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	info := DeviceInfo{
@@ -314,38 +398,55 @@ func main() {
 		Key: hex.EncodeToString(private.PublicKey().Bytes()), Name: os.Args[3], Chip: os.Args[4],
 		High: supportsHigh(), Stream: runtime.GOOS == "darwin", Fresh: runtime.GOOS == "darwin",
 	}
-	allow := os.Args[5] == "yes"
-	first := true
-	for ctx.Err() == nil {
-		session, host, e := openSSH(ctx, os.Args[2], dir)
-		if e != nil {
-			emit("error", e.Error())
-			return
+	auto := os.Getenv("SCREENMESH_AUTO_CONNECT") == "1"
+	err := runPeer(ctx, auto, func(retry bool) (bool, error) {
+		session, host, err := dialSSH(ctx, os.Args[2], dir, retry)
+		if err != nil {
+			return false, err
 		}
-		// A reconnect gets a new SSH session. Never carry an idle helper
-		// across this boundary, even when the SSH target stays the same.
+		defer session.Close()
+		// Keep the device identity, but never carry a desktop forwarding
+		// session or a privileged helper across an SSH reconnect.
 		a := &endpoint{pool: new(interfacePool), session: session, self: info, private: private.Bytes(), host: host}
-		a.sharing.Store(allow && checkSharing())
-		a.allow.Store(allow)
-		err := a.loop(ctx, commands)
-		a.pool.close()
-		allow = a.allow.Load()
-		session.Close()
+		defer a.pool.close()
+		online, rejected := a.loop(ctx, in)
+		if retry && rejected != nil && rejected.Error() == "该设备已在线" {
+			// The relay may still be cleaning up the old connection.
+			return false, nil
+		}
+		return online, rejected
+	})
+	if err != nil && ctx.Err() == nil {
+		emit("error", err.Error())
+	}
+}
+
+func runPeer(ctx context.Context, auto bool, connect func(retry bool) (online bool, err error)) error {
+	attempt := 0
+	for ctx.Err() == nil {
+		online, err := connect(attempt > 0)
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		if first && err != nil && err.Error() == "该设备已在线" {
-			emit("error", err.Error())
-			return
+		// Report invalid settings and login failures immediately. A manual
+		// first connection also reports SSH transport errors to the user.
+		if err != nil && (err != errSSHUnavailable || attempt == 0 && !auto) {
+			return err
 		}
-		first = false
-		emit("reconnect", true)
+		if online {
+			// A new SSH process alone is not proof of relay recovery.
+			attempt = 0
+		}
+		attempt++
+		delay := min(3<<min(attempt-1, 4), 30)
+		emit("reconnect", map[string]int{"attempt": attempt, "delay": delay})
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(3 * time.Second):
+			return nil
+		case <-time.After(time.Duration(delay) * time.Second):
 		}
 	}
+	return nil
 }
 
 const desktopLimit = 4

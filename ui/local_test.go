@@ -131,11 +131,17 @@ func TestSharedUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"join", "rdp", "tcp", "stop"} {
+	for i, want := range []string{"join", "startup", "startup", "autoConnect", "checkUpdate", "openRelease", "rdp", "tcp", "stop"} {
 		select {
 		case c := <-cmds:
 			if c.Op != want {
 				t.Fatalf("want %s got %s", want, c.Op)
+			}
+			if i == 0 && (c.Target != "demo@relay.example.com:2222" || c.Automatic) {
+				t.Fatalf("unexpected target or automatic join: %+v", c)
+			}
+			if i == 1 && c.Enabled != nil || (i == 2 || i == 3) && (c.Enabled == nil || !*c.Enabled) {
+				t.Fatalf("incorrect setting request: %+v", c)
 			}
 		default:
 			t.Fatal("missing command", want)

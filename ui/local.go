@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +29,52 @@ type localUI struct {
 	session      *viewerSession
 }
 type operation struct {
-	Op     string `json:"op"`
-	ID     string `json:"id,omitempty"`
-	Target string `json:"target,omitempty"`
-	Allow  bool   `json:"allow"`
+	Op        string `json:"op"`
+	ID        string `json:"id,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Allow     bool   `json:"allow"`
+	Enabled   *bool  `json:"enabled,omitempty"`
+	Automatic bool   `json:"automatic,omitempty"`
+}
+
+// EventSource can reconnect while SSH and the RFB viewer are still running.
+// Retain a bounded replay window, including messages flushed just before a drop.
+// The app mutex serializes subscriptions and writes.
+type eventFeed struct {
+	seq      uint64
+	recent   [64][]byte
+	messages chan []byte
+}
+
+func (f *eventFeed) notify(kind string, value any) {
+	msg, _ := json.Marshal(map[string]any{"event": kind, "value": value})
+	frame := fmt.Appendf(nil, "id: %d\ndata: %s\n\n", f.seq+1, msg)
+	f.recent[f.seq%uint64(len(f.recent))] = frame
+	f.seq++
+	if f.messages != nil {
+		select {
+		case f.messages <- frame:
+		default:
+			// Force a retry instead of silently losing state on a stalled stream.
+			close(f.messages)
+			f.messages = nil
+		}
+	}
+}
+
+func (f *eventFeed) listen(lastID string) (<-chan []byte, bool) {
+	if f.messages != nil {
+		close(f.messages)
+	}
+	f.messages = make(chan []byte, len(f.recent))
+	id, err := strconv.ParseUint(lastID, 10, 64)
+	if err != nil || id == 0 || id > f.seq || f.seq-id > uint64(len(f.recent)) {
+		return f.messages, false
+	}
+	for i := id; i < f.seq; i++ {
+		f.messages <- f.recent[i%uint64(len(f.recent))]
+	}
+	return f.messages, true
 }
 
 func nonce() string {

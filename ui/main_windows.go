@@ -5,7 +5,6 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -33,53 +32,54 @@ var viewer []byte
 var version = "dev"
 
 type prefs struct {
-	Target   string
-	Identity string
-	Allow    bool
+	Target      string
+	Identity    string
+	Allow       bool
+	AutoConnect bool
 }
 type app struct {
 	*localUI
+	eventFeed
+	updateChecker
 	mu                        sync.Mutex
 	settings                  prefs
 	dir, config, machine, rdp string
+	identity, activeTarget    string
 	window                    uintptr
 	process                   *exec.Cmd
 	input                     io.WriteCloser
-	messages                  chan []byte
 }
 
-func (a *app) save() {
+func (a *app) save() error {
 	b, _ := json.Marshal(a.settings)
-	_ = os.WriteFile(a.config, b, 0600)
+	return os.WriteFile(a.config, b, 0600)
 }
 
 func (a *app) keyName() string {
-	if a.settings.Identity == "" {
+	if a.identity == "" {
 		return ""
 	}
-	return filepath.Base(a.settings.Identity)
-}
-
-func (a *app) notify(kind string, value any) {
-	msg, _ := json.Marshal(map[string]any{"event": kind, "value": value})
-	select {
-	case a.messages <- msg:
-	default:
-	}
+	return filepath.Base(a.identity)
 }
 
 func (a *app) subscribe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	flush := w.(http.Flusher)
 	a.mu.Lock()
-	if a.messages != nil {
-		close(a.messages)
-		a.leave()
+	messages, resumed := a.listen(r.Header.Get("Last-Event-ID"))
+	if !resumed {
+		a.notify("config", map[string]any{
+			"name": a.machine, "chip": "x64", "identity": a.keyName(), "allow": a.settings.Allow,
+			"target": a.settings.Target, "activeTarget": a.activeTarget,
+			"version": version, "update": a.updateState, "startup": startup(nil), "autoConnect": a.settings.AutoConnect,
+			"initial": a.seq == 0, "running": a.process != nil,
+		})
+		if a.updateState.State == "" {
+			a.checkUpdate()
+		}
 	}
-	messages := make(chan []byte, 64)
-	a.messages = messages
-	a.notify("config", map[string]any{"name": a.machine, "chip": "x64", "target": a.settings.Target, "identity": a.keyName(), "allow": a.settings.Allow, "version": version})
 	a.mu.Unlock()
+	flush.Flush()
 	for {
 		select {
 		case <-r.Context().Done():
@@ -88,7 +88,7 @@ func (a *app) subscribe(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			if _, err := w.Write(b); err != nil {
 				return
 			}
 			flush.Flush()
@@ -103,6 +103,7 @@ func (a *app) leave() {
 	}
 	a.process = nil
 	a.input = nil
+	a.activeTarget = ""
 }
 func (a *app) command(cmd operation) {
 	a.mu.Lock()
@@ -112,7 +113,7 @@ func (a *app) command(cmd operation) {
 		if a.process != nil || cmd.Target == "" {
 			return
 		}
-		a.start(cmd.Target)
+		a.start(cmd.Target, cmd.Automatic && a.settings.AutoConnect)
 		return
 	case "leave":
 		a.leave()
@@ -124,10 +125,10 @@ func (a *app) command(cmd operation) {
 		}
 		if cmd.Op == "pick" {
 			if file := chooseKey(a.window); file != "" {
-				a.settings.Identity = file
+				a.identity = file
 			}
 		} else {
-			a.settings.Identity = ""
+			a.identity = ""
 		}
 		a.notify("identity", a.keyName())
 		return
@@ -137,9 +138,34 @@ func (a *app) command(cmd operation) {
 	case "settings":
 		openSettings()
 		return
+	case "checkUpdate":
+		a.checkUpdate()
+		return
+	case "openRelease":
+		a.openRelease()
+		return
+	case "startup":
+		a.notify("startup", startup(cmd.Enabled))
+		return
+	case "startupSettings":
+		windows.ShellExecute(0, ptr("open"), ptr("ms-settings:startupapps"), nil, nil, windows.SW_SHOWNORMAL)
+		return
+	case "autoConnect":
+		if cmd.Enabled != nil {
+			previous := a.settings.AutoConnect
+			a.settings.AutoConnect = *cmd.Enabled && a.settings.Target != ""
+			if a.save() != nil {
+				a.settings.AutoConnect = previous
+				a.notify("error", "无法保存自动连接设置，请检查本地配置文件的权限。")
+			}
+		}
+		a.notify("autoConnect", a.settings.AutoConnect)
+		return
 	case "allow":
 		a.settings.Allow = cmd.Allow
-		a.save()
+		if a.save() != nil {
+			a.notify("error", "无法保存被控设置，本次更改仅在当前运行期间有效。")
+		}
 	case "stop", "tcp", "rdp", "refresh":
 	default:
 		return
@@ -148,14 +174,18 @@ func (a *app) command(cmd operation) {
 		_ = json.NewEncoder(a.input).Encode(cmd)
 	}
 }
-func (a *app) start(address string) {
+func (a *app) start(address string, automatic bool) {
 	allow := "no"
 	if a.settings.Allow {
 		allow = "yes"
 	}
 	cmd := exec.Command(filepath.Join(a.dir, "Helpers", "ScreenMeshEngine.exe"), "join", address, a.machine, "x64", allow)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Env = append(os.Environ(), "SCREENMESH_SSH_IDENTITY="+a.settings.Identity)
+	auto := "0"
+	if automatic {
+		auto = "1"
+	}
+	cmd.Env = append(os.Environ(), "SCREENMESH_SSH_IDENTITY="+a.identity, "SCREENMESH_AUTO_CONNECT="+auto)
 	input, err := cmd.StdinPipe()
 	if err == nil {
 		var output io.ReadCloser
@@ -165,6 +195,7 @@ func (a *app) start(address string) {
 		}
 		if err == nil {
 			a.input, a.process = input, cmd
+			a.activeTarget = address
 			go a.consume(cmd, output, address)
 			return
 		}
@@ -207,7 +238,10 @@ func (a *app) consume(cmd *exec.Cmd, output io.Reader, address string) {
 				if m.Event == "online" && !saved {
 					saved = true
 					a.settings.Target = address
-					a.save()
+					a.settings.Identity = a.identity
+					if a.save() != nil {
+						a.notify("error", "无法保存此次连接，下次启动可能仍会使用原来的中转机。")
+					}
 				}
 				if m.Event == "ended" || m.Event == "reconnect" {
 					a.clearViewer()
@@ -284,12 +318,39 @@ func chooseKey(owner uintptr) string {
 func main() {
 	runtime.LockOSThread()
 	exe, _ := os.Executable()
+	mode := ""
+	if len(os.Args) == 2 {
+		mode = os.Args[1]
+	}
+	if mode == "--background" {
+		// go-webview2 always calls ShowWindow while creating the WebView.
+		// STARTUPINFO hides that first show, before we can install the tray.
+		cmd := exec.Command(exe, "--tray")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if cmd.Start() == nil {
+			cmd.Process.Release()
+			return
+		}
+	}
+	background := mode == "--tray" || mode == "--background"
+	instance, err := startInstance(`Local\ScreenMesh`, background, mode == "--quit")
+	if err != nil {
+		windows.MessageBox(0, ptr("无法与 ScreenMesh 进程通信。"), ptr("ScreenMesh"), windows.MB_ICONERROR)
+		return
+	}
+	if instance == nil {
+		return
+	}
+	defer instance.close()
 	local := filepath.Join(os.Getenv("LOCALAPPDATA"), "ScreenMesh")
 	os.MkdirAll(local, 0700)
 	a := &app{dir: filepath.Dir(exe), config: filepath.Join(local, "settings.json")}
 	a.machine, _ = os.Hostname()
 	data, _ := os.ReadFile(a.config)
-	_ = json.Unmarshal(data, &a.settings)
+	if json.Unmarshal(data, &a.settings) != nil {
+		a.settings = prefs{}
+	}
+	a.identity = a.settings.Identity
 	fail := func(msg string) { windows.MessageBox(0, ptr(msg), ptr("ScreenMesh"), windows.MB_ICONERROR) }
 	if v, err := webviewloader.GetInstalledVersion(); err != nil || v == "" {
 		fail("请安装 Microsoft Edge WebView2 Runtime 后重试。")
@@ -312,12 +373,16 @@ func main() {
 	defer w.Destroy()
 	w.SetSize(660, 620, webview.HintMin)
 	a.window = uintptr(w.Window())
+	tray := a.installTray(w, background)
+	defer tray.remove()
+	instance.watch(w, a.window)
 	server := &http.Server{Handler: a.localUI, ReadHeaderTimeout: 5 * time.Second}
 	go server.Serve(ln)
 	w.Navigate("http://" + a.host + a.root)
 	w.Run()
 	server.Close()
 	a.mu.Lock()
+	a.stopUpdates()
 	a.leave()
 	a.mu.Unlock()
 }

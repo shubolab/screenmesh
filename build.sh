@@ -5,6 +5,8 @@ export GOTOOLCHAIN=go1.27.3
 root="$PWD/.build"
 app="$PWD/dist/ScreenMesh.app"
 contents=$app/Contents
+# Don't sign leftover resources from an earlier build.
+rm -rf "$app"
 mkdir -p "$root/ScreenMesh.iconset" "$contents"/{Resources,Helpers,MacOS}
 cp ui/Info.plist "$contents/"
 cp NOTICE.txt ui/index.html "$contents/Resources/"
@@ -23,7 +25,10 @@ for arch in arm64 x86_64; do
 done
 lipo -create "$root/net-arm64" "$root/net-x86_64" -output "$contents/Helpers/ScreenMeshEngine"
 lipo -create "$root/ui-arm64" "$root/ui-x86_64" -output "$contents/MacOS/ScreenMesh"
-codesign -f -s - "$contents/Helpers/ScreenMeshEngine"
-codesign -f -s - "$app"
+# Local builds use the same runtime restrictions as the distribution build.
+# package-dmg.sh --release signs the staged copy with Developer ID.
+bundle=$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")
+codesign --force --sign - --options runtime --identifier "$bundle.engine" "$contents/Helpers/ScreenMeshEngine"
+codesign --force --sign - --options runtime "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 file "$contents/Helpers/ScreenMeshEngine" "$contents/MacOS/ScreenMesh"

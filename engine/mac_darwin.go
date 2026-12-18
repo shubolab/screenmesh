@@ -169,7 +169,7 @@ func checkRoute(name, role string, slot byte) error {
 	local, peer := slotIPs(role, slot)
 	iface, e := net.InterfaceByName(name)
 	if e != nil || iface.Flags&net.FlagUp == 0 {
-		return errors.New("临时网卡已失效，请改用兼容转发")
+		return errors.New("临时网卡已失效，请改用标准模式")
 	}
 	addrs, e := iface.Addrs()
 	if e != nil {
@@ -187,7 +187,7 @@ func checkRoute(name, role string, slot byte) error {
 	}
 	rt, e := exec.Command("/sbin/route", "-n", "get", peer).Output()
 	if e != nil || !strings.Contains(string(rt), "interface: "+name+"\n") {
-		return errors.New("虚拟地址被其他网络占用，请改用兼容转发")
+		return errors.New("虚拟地址被其他网络占用，请改用标准模式")
 	}
 	return nil
 }
@@ -231,11 +231,11 @@ func launchInterface(ctx context.Context, role string) (*net.UnixConn, error) {
 			return nil, ctx.Err()
 		}
 		if errors.Is(e, os.ErrDeadlineExceeded) {
-			return nil, errors.New("等待系统授权超时。请在本机确认弹窗，或取消勾选高性能后使用标准 UDP 转发")
+			return nil, errors.New("等待授权超时。请重试并确认系统弹窗，或改用标准模式")
 		}
 		select {
 		case <-exited:
-			return nil, errors.New("未完成授权或临时网卡创建失败，可使用标准 UDP 转发")
+			return nil, errors.New("未完成授权或临时网卡创建失败，可改用标准模式")
 		default:
 			return nil, e
 		}

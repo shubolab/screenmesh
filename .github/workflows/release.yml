@@ -11,6 +11,10 @@ on:
         description: 'Optional version for a test build (no release)'
         type: string
         required: false
+      notarize:
+        description: 'Sign with Developer ID and submit to Apple (no release)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +23,10 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 60
+    outputs:
+      notarized_sha256: ${{ steps.sign.outputs.sha256 }}
+      windows_only: ${{ steps.sign.outputs.windows_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,10 +67,36 @@ jobs:
           go vet ./...
           go test -race -count=1 -timeout=2m ./...
 
-      - name: Build and verify Universal DMG
+      - name: Build Universal app and test signing checks
         run: |
           ./build.sh
-          ./scripts/package-dmg.sh
+          ./scripts/test-macos-signing.sh
+
+      - name: Package development DMG
+        if: github.event_name == 'workflow_dispatch' && !inputs.notarize
+        run: ./scripts/package-dmg.sh
+
+      - name: Sign, notarize, staple and assess Universal DMG
+        id: sign
+        if: github.event_name == 'push' || inputs.notarize
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          # A preview can ship Windows alone on a repo without Apple credentials.
+          # Partial configuration and failed notarization must still fail the job.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == *-* &&
+                -z "$MACOS_CERTIFICATE_BASE64$MACOS_CERTIFICATE_PASSWORD$APPLE_TEAM_ID$APPLE_ID$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            echo "No Apple credentials configured. Publishing a Windows-only preview."
+            echo "windows_only=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ./scripts/ci-sign-macos.sh
+          hash=$(shasum -a 256 dist/ScreenMesh-macOS-Universal.dmg)
+          echo "sha256=${hash%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Build Windows x64 installer and test shared UI
         run: |
@@ -72,15 +105,23 @@ jobs:
           (cd engine && GOOS=windows GOARCH=amd64 go vet ./...)
           cd ui
           GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go test -c -o ../dist/ScreenMesh-windows.test.exe .
           export SCREENMESH_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
           go test -race -count=1 -timeout=90s ./...
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ScreenMesh-windows-tests
+          path: dist/ScreenMesh-windows.test.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
           name: ScreenMesh-installers
           path: |
-            dist/ScreenMesh-macOS-Universal.dmg
-            dist/ScreenMesh-macOS-Universal.dmg.sha256
+            dist/ScreenMesh-macOS-Universal*.dmg
+            dist/ScreenMesh-macOS-Universal*.dmg.sha256
             dist/ScreenMesh-Windows-x64-Setup.exe
             dist/ScreenMesh-Windows-x64-Setup.exe.sha256
           if-no-files-found: error
@@ -92,6 +133,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ScreenMesh-windows-tests
+      - name: Test Win32 tray, login item and update handling
+        shell: pwsh
+        run: .\ScreenMesh-windows.test.exe -test.v -test.timeout=60s
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ScreenMesh-installers
@@ -121,10 +168,28 @@ jobs:
               }
             }
             if (!$ready) { throw 'WebView2 startup failed' }
+            $shell = Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $app.SessionId
+            if (!$app.CloseMainWindow()) { throw 'Could not close the main window' }
+            if ($app.WaitForExit(2000)) {
+              if ($shell) { throw 'ScreenMesh exited instead of hiding in the tray' }
+              Write-Host 'No Explorer in this session. Verified normal close without a tray.'
+            } else {
+              $app.Refresh()
+              if ($app.MainWindowHandle -ne 0) { throw 'The main window did not hide' }
+              $second = Start-Process -FilePath "$dir\ScreenMesh.exe" -PassThru
+              if (!$second.WaitForExit(10000) -or $second.ExitCode -ne 0) { throw 'Second launch did not redirect to the tray instance' }
+              for ($i=0; $i -lt 20; $i++) {
+                Start-Sleep -Milliseconds 250
+                $app.Refresh()
+                if ($app.MainWindowTitle -eq 'ScreenMesh') { break }
+              }
+              if ($app.MainWindowTitle -ne 'ScreenMesh') { throw 'The original window was not restored' }
+              $quit = Start-Process -FilePath "$dir\ScreenMesh.exe" -ArgumentList '--quit' -Wait -PassThru
+              if ($quit.ExitCode -ne 0 -or !$app.WaitForExit(10000)) { throw 'Explicit exit failed' }
+            }
           } finally {
             if (!$app.HasExited) {
-              $null = $app.CloseMainWindow()
-              if (!$app.WaitForExit(10000)) { Stop-Process -Id $app.Id }
+              Stop-Process -Id $app.Id
             }
           }
           $result = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
@@ -146,17 +211,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          NOTARIZED_SHA256: ${{ needs.build.outputs.notarized_sha256 }}
+          WINDOWS_ONLY: ${{ needs.build.outputs.windows_only }}
         shell: bash
         run: |
-          name=ScreenMesh-macOS-Universal.dmg
           windows=ScreenMesh-Windows-x64-Setup.exe
-          sha256sum "$name" | cmp - "$name.sha256"
           sha256sum "$windows" | cmp - "$windows.sha256"
+          files=("$windows" "$windows.sha256")
+          platforms="Windows x64"
+          notes="适用于 Windows 10/11 x64。安装包未签名。升级前请先从系统托盘退出旧版 ScreenMesh。"
+          if [[ "$WINDOWS_ONLY" == true ]]; then
+            [[ "$GITHUB_REF_NAME" == *-* ]] || exit 1
+            notes+=" 此预发布版仅提供 Windows 安装包。"
+          else
+            name=ScreenMesh-macOS-Universal.dmg
+            printf '%s  %s\n' "$NOTARIZED_SHA256" "$name" | cmp - "$name.sha256"
+            sha256sum "$name" | cmp - "$name.sha256"
+            files+=("$name" "$name.sha256")
+            platforms+=" & macOS Universal"
+            notes+=" Mac 版支持 macOS 13 及以上，已使用 Developer ID 签名并通过 Apple 公证，DMG 已附公证票据。"
+          fi
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags+=(--prerelease --latest=false)
           fi
-          gh release create "$GITHUB_REF_NAME" "$name" "$name.sha256" "$windows" "$windows.sha256" \
-            --verify-tag --title "ScreenMesh $GITHUB_REF_NAME · macOS Universal & Windows x64" \
-            --notes 'macOS 13+ Universal 和 Windows 10/11 x64。两端使用同一 Linux SSH 账户，按被控系统自动选择 RDP 或屏幕共享。Mac 版使用本地临时签名，未经 Apple 公证。Windows 版未签名。' \
-            --generate-notes "${flags[@]}"
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --verify-tag --title "ScreenMesh $GITHUB_REF_NAME · $platforms" \
+            --notes "$notes" --generate-notes "${flags[@]}"

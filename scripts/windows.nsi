@@ -39,6 +39,13 @@ Section "ScreenMesh"
   File "../.build/windows/Resources/NOTICE.txt"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; Migrate an existing enabled entry without opting new installations in.
+  SetRegView 64
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ScreenMesh"
+  ${If} $0 == '"$INSTDIR\ScreenMesh.exe"'
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ScreenMesh" '"$INSTDIR\ScreenMesh.exe" --background'
+  ${EndIf}
+  SetRegView lastused
   CreateShortCut "$SMPROGRAMS\ScreenMesh.lnk" "$INSTDIR\ScreenMesh.exe"
   CreateShortCut "$DESKTOP\ScreenMesh.lnk" "$INSTDIR\ScreenMesh.exe"
   WriteRegStr HKCU "${UninstallKey}" "DisplayName" "ScreenMesh"
@@ -49,6 +56,13 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  SetRegView 64
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ScreenMesh"
+  ${If} $0 == '"$INSTDIR\ScreenMesh.exe"'
+  ${OrIf} $0 == '"$INSTDIR\ScreenMesh.exe" --background'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ScreenMesh"
+  ${EndIf}
+  SetRegView lastused
   Delete "$DESKTOP\ScreenMesh.lnk"
   Delete "$SMPROGRAMS\ScreenMesh.lnk"
   DeleteRegKey HKCU "${UninstallKey}"

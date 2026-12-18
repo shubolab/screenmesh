@@ -1,21 +1,34 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import WebKit
 
 @main
-final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     private var window: NSWindow!
     private var view: WKWebView!
+    private var statusItem: NSStatusItem!
+    private let connectionItem = NSMenuItem()
+    private let updateItem = NSMenuItem()
+    private var updateCheck: Process?
+    private var updateTimer: Timer?
+    private var updateState: [String:String] = [:]
+    private var releaseURL: URL?
+    private let version = Bundle.main.object(forInfoDictionaryKey: "ScreenMeshVersion") as? String
+        ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+    private let engineURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ScreenMeshEngine")
     private var engine: Process?
     private var input: Pipe?
     private var desktop: URL?
     private var temporaryFile: URL?
     private var hadError = false
     private var online = false
+    private var configured = false
     private let defaults = UserDefaults.standard
     private var identity = UserDefaults.standard.string(forKey: "identity") ?? ""
-    private var target = UserDefaults.standard.string(forKey: "target") ?? ""
+    private var target = ""
     private var allow = UserDefaults.standard.bool(forKey: "allow")
+    private var autoConnect = UserDefaults.standard.bool(forKey: "autoConnect")
     private let name = Host.current().localizedName ?? "我的 Mac"
     #if arch(arm64)
     private let chip = "Apple 芯片"
@@ -29,15 +42,20 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         let app = NSApplication.shared
         let delegate = App()
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         withExtendedLifetime(delegate) { app.run() }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        let launch = NSAppleEventManager.shared().currentAppleEvent
+        let login = launch?.eventID == kAEOpenApplication &&
+            launch?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        installStatusItem()
         let menu = NSMenu()
         let root = NSMenuItem()
         menu.addItem(root)
         root.submenu = NSMenu(title: "ScreenMesh")
+        root.submenu?.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         root.submenu?.addItem(withTitle: "退出 ScreenMesh", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let edit = NSMenuItem()
         menu.addItem(edit)
@@ -54,18 +72,115 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 660),
                           styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
         window.title = "ScreenMesh"
+        window.delegate = self
         window.contentMinSize = NSSize(width: 660, height: 580)
         window.isReleasedWhenClosed = false
         window.contentView = view
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !login { showWindow() }
         guard let url = Bundle.main.url(forResource: "index", withExtension: "html"),
               let html = try? String(contentsOf: url, encoding: .utf8) else {
             NSApp.terminate(nil)
             return
         }
         view.loadHTMLString(html, baseURL: nil)
+    }
+
+    private func installStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            if let image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "ScreenMesh") {
+                image.isTemplate = true
+                button.image = image
+            } else {
+                button.title = "ScreenMesh"
+            }
+            button.setAccessibilityLabel("ScreenMesh")
+        }
+        let menu = NSMenu()
+        menu.addItem(connectionItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow), keyEquivalent: "").target = self
+        updateItem.title = "检查更新…"
+        updateItem.action = #selector(updateFromMenu)
+        updateItem.target = self
+        menu.addItem(updateItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 ScreenMesh", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        statusItem.menu = menu
+        setStatus("未连接")
+    }
+    private func setStatus(_ status: String) {
+        connectionItem.title = "ScreenMesh · " + status
+        statusItem.button?.toolTip = connectionItem.title
+    }
+    @objc private func showWindow() {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if window != nil { showWindow() }
+        return false
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Keep the WebView, SSH engine and active desktop forward alive.
+        sender.orderOut(nil)
+        return false
+    }
+    @objc private func updateFromMenu() {
+        if let url = releaseURL {
+            NSWorkspace.shared.open(url)
+        } else {
+            showWindow()
+            notify("showSettings", true)
+            checkUpdate()
+        }
+    }
+    private func checkUpdate() {
+        guard updateCheck == nil else { return }
+        let p = Process(), output = Pipe()
+        p.executableURL = engineURL
+        p.arguments = ["check-update", version]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = output
+        p.standardError = FileHandle.nullDevice
+        updateCheck = p
+        updateState = ["state": "checking"]
+        notify("update", updateState)
+        do { try p.run() } catch { finishUpdate(nil); return }
+        DispatchQueue.global().async {
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                if self.updateCheck === p { self.finishUpdate(p.terminationStatus == 0 ? data : nil) }
+            }
+        }
+    }
+    private func finishUpdate(_ data: Data?) {
+        updateCheck = nil
+        releaseURL = nil
+        updateItem.title = "检查更新…"
+        updateState = ["state":"error", "message":"暂时无法检查更新，请稍后重试。"]
+        if let data = data, let result = try? JSONSerialization.jsonObject(with: data) as? [String:Any],
+           let error = result["error"] as? String, let available = result["available"] as? Bool {
+            if !error.isEmpty {
+                updateState["message"] = error
+            } else if !available {
+                updateState = ["state":"current"]
+            } else if let tag = result["tag"] as? String, let newer = result["version"] as? String,
+                      tag.utf8.count <= 96, (tag == newer || tag == "v" + newer),
+                      tag.range(of: #"\Av?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?\z"#, options: .regularExpression) != nil {
+                releaseURL = URL(string: "https://github.com/vibecodingworks/screenmesh/releases/tag/" + tag)
+                updateState = ["state":"available", "version":newer]
+                updateItem.title = "查看新版本 " + newer
+            }
+        }
+        notify("update", updateState)
+        updateTimer?.invalidate()
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: false) { [weak self] _ in
+            self?.checkUpdate()
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -77,18 +192,56 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
                                  arguments: ["kind":kind, "payload":value], in: nil, in: .page, completionHandler: nil)
     }
     private var keyName: String { identity.isEmpty ? "" : URL(fileURLWithPath: identity).lastPathComponent }
+    private func startup(_ enabled: Bool? = nil) -> [String:Any] {
+        let service = SMAppService.mainApp
+        let previous = service.status
+        var message = ""
+        do {
+            if enabled == true && (previous == .notRegistered || previous == .notFound) {
+                try service.register()
+            } else if enabled == false && (previous == .enabled || previous == .requiresApproval) {
+                try service.unregister()
+            }
+        } catch {
+            message = "无法更改登录项，请在系统设置中检查 ScreenMesh。"
+        }
+        let status = enabled == nil ? previous : service.status
+        if status == .requiresApproval {
+            message = "请在系统设置的「登录项」中允许 ScreenMesh 登录时打开。"
+        } else if status == .notFound {
+            message = "找不到登录项，请将 ScreenMesh 安装到「应用程序」后重试。"
+        }
+        return ["enabled": status == .enabled, "message": message, "needsApproval": status == .requiresApproval]
+    }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let command = message.body as? [String:Any],
               let op = command["op"] as? String else { return }
         switch op {
         case "ready":
-            let info = Bundle.main.infoDictionary ?? [:]
-            notify("config", ["version": info["ScreenMeshVersion"] ?? info["CFBundleShortVersionString"] ?? "",
-                              "name": name, "high": high, "chip": chip, "allow": allow, "identity": keyName, "target": target])
+            let saved = defaults.string(forKey: "target") ?? ""
+            notify("config", ["version": version, "update": updateState,
+                              "startup": startup(), "autoConnect": autoConnect,
+                              "initial": !configured, "running": engine != nil,
+                              "name": name, "high": high, "chip": chip, "allow": allow, "identity": keyName,
+                              "target": saved, "activeTarget": engine == nil ? "" : target])
+            if !configured { configured = true; checkUpdate() }
+        case "checkUpdate": checkUpdate()
+        case "openRelease":
+            if let url = releaseURL { NSWorkspace.shared.open(url) }
+        case "startup":
+            notify("startup", startup(command["enabled"] as? Bool))
+        case "startupSettings":
+            SMAppService.openSystemSettingsLoginItems()
+        case "autoConnect":
+            if let enabled = command["enabled"] as? Bool {
+                autoConnect = enabled && !(defaults.string(forKey: "target") ?? "").isEmpty
+                defaults.set(autoConnect, forKey: "autoConnect")
+            }
+            notify("autoConnect", autoConnect)
         case "join":
             guard engine == nil, let address = command["target"] as? String, !address.isEmpty else { return }
             target = address
-            start()
+            start(automatic: autoConnect && command["automatic"] as? Bool == true)
         case "leave": leave()
         case "settings":
             NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.Sharing-Settings.extension")!)
@@ -167,6 +320,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         switch kind {
         case "online":
             if !online {
+                setStatus("中转机在线")
                 defaults.set(target, forKey: "target")
                 defaults.set(identity, forKey: "identity")
             }
@@ -174,40 +328,28 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         case "open", "openRDP":
             if let address = value as? String { prepareDesktop(address, rdp: kind == "openRDP") }
         case "error": hadError = true
-        case "reconnect": online = false; clearDesktop()
+        case "reconnect": online = false; setStatus("正在重连"); clearDesktop()
         case "ended": clearDesktop()
         default: break
         }
     }
-    private func start() {
-        let p = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+    private func start(automatic: Bool) {
+        let p = Process(), stdin = Pipe(), stdout = Pipe()
         engine = p
+        setStatus("正在连接")
         input = stdin
         hadError = false
         p.standardInput = stdin
         p.standardOutput = stdout
-        p.standardError = stderr
-        p.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ScreenMeshEngine")
+        // The engine classifies SSH failures and reports them via JSON on both platforms.
+        p.standardError = FileHandle.nullDevice
+        p.executableURL = engineURL
         p.arguments = ["join", target, name, chip, allow ? "yes" : "no"]
         var env = ProcessInfo.processInfo.environment
         env["SCREENMESH_SSH_IDENTITY"] = identity
+        env["SCREENMESH_AUTO_CONNECT"] = automatic ? "1" : "0"
         p.environment = env
         do { try p.run() } catch { notify("error", "无法启动网络组件。"); leave(); return }
-        DispatchQueue.global().async {
-            var log = Data()
-            while true {
-                let chunk = stderr.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
-                log.append(chunk)
-                log = Data(log.suffix(2000))
-            }
-            let output = String(decoding: log, as: UTF8.self)
-            DispatchQueue.main.async {
-                guard self.engine === p else { return }
-                if output.contains("Permission denied") { self.notify("error", "SSH 认证失败，请检查账户或选择私钥。") }
-                if output.contains("Host key verification") { self.notify("error", "主机指纹未通过校验，请确认服务器身份。") }
-            }
-        }
         DispatchQueue.global().async {
             var buffer = Data()
             while true {
@@ -232,9 +374,16 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         try? input?.fileHandleForWriting.close()
         input = nil
         online = false
+        setStatus("未连接")
         clearDesktop()
         notify("left", true)
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { leave() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification: Notification) {
+        updateTimer?.invalidate()
+        if let p = updateCheck, p.isRunning { p.terminate() }
+        updateCheck = nil
+        leave()
+        NSStatusBar.system.removeStatusItem(statusItem)
+    }
 }

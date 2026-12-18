@@ -30,7 +30,7 @@ func acceptDesktop(ctx context.Context, ln net.Listener, stack *netstack.Net, ro
 			remote, err = stack.DialContextTCPAddrPort(dialCtx, desktop)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("无法建立屏幕共享连接，请检查对方共享设置或切换兼容转发")
+			return nil, fmt.Errorf("无法连接屏幕共享，请检查对方共享设置，或在设置中开启「标准模式仅用 SSH 转发」")
 		}
 		return remote, nil
 	})
@@ -160,7 +160,7 @@ func (a *endpoint) runUDP(parent context.Context, t tun.Device, c net.Conn, m Me
 				case <-l.stop:
 					return
 				case <-d.Wait():
-					fail(fmt.Errorf("临时网络接口已关闭，请切换兼容模式"))
+					fail(fmt.Errorf("临时网络接口已关闭，请改用标准模式"))
 					return
 				default:
 				}
@@ -183,7 +183,7 @@ func (a *endpoint) runUDP(parent context.Context, t tun.Device, c net.Conn, m Me
 		case <-ctx.Done():
 			return
 		case <-d.Wait():
-			fail(fmt.Errorf("临时网络接口已关闭，请切换兼容模式"))
+			fail(fmt.Errorf("临时网络接口已关闭，请改用标准模式"))
 			return
 		case <-l.stop:
 			return
@@ -202,7 +202,7 @@ func (a *endpoint) incomingUDP(ctx context.Context, c net.Conn, m Message) {
 	}
 	if m.Op == "udp" {
 		if !m.Self.High || !m.Self.Fresh || m.Slot == 0 || m.Slot > 63 {
-			put(c, Message{Error: "请将主控端更新到新版 ScreenMesh，或改用兼容转发"})
+			put(c, Message{Error: "请将主控端更新到新版 ScreenMesh，或改用标准模式"})
 			return
 		}
 		if !a.self.High {
@@ -250,7 +250,7 @@ func (a *endpoint) outgoingUDP(ctx context.Context, cmd command) {
 	defer c.Close()
 	if slot != 0 && m.Slot != slot {
 		t.Close()
-		emit("error", "对方版本不兼容，请将两端都更新到 0.4.1")
+		emit("error", "对方版本不兼容，请更新两端的 ScreenMesh 或改用标准模式")
 		return
 	}
 	a.runUDP(ctx, t, c, m, "viewer")
