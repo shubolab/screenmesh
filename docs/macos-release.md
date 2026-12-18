@@ -1,6 +1,6 @@
 # macOS 签名与公证
 
-0.5.0-rc.1 的应用和引擎使用临时签名，DMG 未签名，也没有公证票据。`codesign --verify --deep --strict` 能验证包内文件的完整性，临时签名也能通过这项检查。发布时还需要验证开发者身份、Apple 公证结果和 Gatekeeper 的评估结果。
+0.5.0-rc.1 和 0.5.0-rc.2 的应用和引擎使用临时签名，DMG 未签名，也没有公证票据。RC.2 的 Mac 安装包来自[同一标签提交的试构建](https://github.com/vibecodingworks/screenmesh/actions/runs/50243477624)，经验证后手动补发。`codesign --verify --deep --strict` 能验证包内文件的完整性，临时签名也能通过这项检查。正式发布时还需要验证开发者身份、Apple 公证结果和 Gatekeeper 的评估结果。
 
 ## 配置 GitHub Actions
 
@@ -30,7 +30,7 @@ base64 -i "$HOME/Keys/DeveloperID.p12" | gh secret set MACOS_CERTIFICATE_BASE64
 2. 从构建产物下载 DMG 和同名校验文件，按下文验收。确认通过后，在同一提交上推送新标签，例如 `v0.5.0-rc.3`。标签构建会重新签名、公证和验证。已发布的标签请勿复用。
 3. 标签发布会校验签名步骤输出的 SHA-256，确保上传的是附票后验证过的 DMG。凭据配置不完整、签名失败、公证未获 `Accepted`、附票失败或 Gatekeeper 拒绝时，整个发布都会停止。请勿手动上传测试包。
 
-仓库尚未配置上述任何 Apple 凭据时，预发布标签只发布 Windows 安装包和校验文件，正式版标签会构建失败。所有公开发布的新版 DMG 都必须通过签名与公证验证。
+仓库尚未配置上述任何 Apple 凭据时，预发布标签只会自动发布 Windows 安装包和校验文件，正式版标签会构建失败。工作流只会向 GitHub Release 上传通过签名与公证验证的 DMG。
 
 ## 在 Mac 上单独签名
 

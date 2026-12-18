@@ -19,12 +19,12 @@ ScreenMesh 通过自建的 Linux SSH 中转机，把不同网络里的 Windows �
 
 | 系统 | 安装包 | 安装和运行 |
 | --- | --- | --- |
-| macOS 13 及以上，Intel 和 Apple 芯片 | `ScreenMesh-macOS-Universal.dmg` | 选择发布说明中标明已通过 Apple 公证的版本。打开 DMG，将 ScreenMesh 拖入「应用程序」。 |
+| macOS 13 及以上，Intel 和 Apple 芯片 | `ScreenMesh-macOS-Universal.dmg` | 打开 DMG，将 ScreenMesh 拖入「应用程序」。请留意发布说明中的签名与公证状态。 |
 | Windows 10/11 x64 | `ScreenMesh-Windows-x64-Setup.exe` | 按当前用户安装。需要系统的 OpenSSH 客户端和 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。安装包未签名。 |
 
-**Windows 预览版**　0.5.0-rc.2 仅提供 Windows x64 安装包。升级或卸载前请完全退出旧版。如果旧版常驻系统托盘，右键点击图标并选择「退出 ScreenMesh」。
+[0.5.0-rc.2](https://github.com/vibecodingworks/screenmesh/releases/tag/v0.5.0-rc.2) 提供 macOS 通用版和 Windows x64 安装包。升级或卸载前请完全退出旧版。对于常驻后台的版本，请在 Mac 菜单栏或 Windows 系统托盘中选择「退出 ScreenMesh」。
 
-**关于 macOS 的验证提示**　0.5.0-rc.1 使用临时签名，未经 Apple 公证，macOS 可能提示 Apple 无法验证软件是否包含恶意软件。请等待已公证的新版本并重新下载。无需关闭 Gatekeeper 或移除下载隔离属性。
+**macOS 预览版使用临时签名。** 0.5.0-rc.1 和 0.5.0-rc.2 均未经 Apple 公证，首次打开时 macOS 可能提示无法验证开发者。请保留系统默认的 Gatekeeper 和下载隔离设置。
 
 Mac 使用 AppKit 和 WKWebView，Windows 使用 WebView2。两端加载同一份界面，使用 Go 引擎。Linux 中转程序随应用提供，在首次连接时通过 SSH 自动上传。无需安装常驻服务或向公网开放 3389、5900。
 
