@@ -69,8 +69,8 @@ fi
 for exe in MacOS/ScreenMesh Helpers/ScreenMeshEngine; do
   archs=$(lipo -archs "$contents/$exe")
   echo "$exe: $archs"
-  lipo -verify_arch arm64 "$contents/$exe"
-  lipo -verify_arch x86_64 "$contents/$exe"
+  lipo "$contents/$exe" -verify_arch arm64
+  lipo "$contents/$exe" -verify_arch x86_64
 done
 for arch in arm64 amd64; do
   gzip -t "$contents/Resources/node-$arch.gz"
