@@ -356,18 +356,10 @@ func main() {
 		fail("请安装 Microsoft Edge WebView2 Runtime 后重试。")
 		return
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		fail("无法启动本地界面。")
-		return
-	}
-	a.localUI = &localUI{host: ln.Addr().String(), root: "/" + nonce() + "/", commands: a.command, events: a.subscribe,
-		html: bytes.Replace(page, []byte("<!--VIEWER-->"), []byte(`<script type="module" src="viewer.js"></script>`), 1), viewer: viewer}
 	w := webview.NewWithOptions(webview.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(local, "WebView2"),
 		WindowOptions: webview.WindowOptions{Title: "ScreenMesh", Width: 940, Height: 730, Center: true, IconId: 1}})
 	if w == nil {
 		fail("无法打开 WebView2 窗口。")
-		ln.Close()
 		return
 	}
 	defer w.Destroy()
@@ -375,6 +367,15 @@ func main() {
 	a.window = uintptr(w.Window())
 	tray := a.installTray(w, background)
 	defer tray.remove()
+	// WebView2 shows a window and pumps messages during initialization.
+	// Expose the UI listener only once the window's close handler is installed.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fail("无法启动本地界面。")
+		return
+	}
+	a.localUI = &localUI{host: ln.Addr().String(), root: "/" + nonce() + "/", commands: a.command, events: a.subscribe,
+		html: bytes.Replace(page, []byte("<!--VIEWER-->"), []byte(`<script type="module" src="viewer.js"></script>`), 1), viewer: viewer}
 	instance.watch(w, a.window)
 	server := &http.Server{Handler: a.localUI, ReadHeaderTimeout: 5 * time.Second}
 	go server.Serve(ln)

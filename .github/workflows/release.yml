@@ -154,7 +154,14 @@ jobs:
           foreach ($file in 'ScreenMesh.exe','Helpers\ScreenMeshEngine.exe','WebView2Loader.dll','Resources\node-amd64.gz','Resources\node-arm64.gz','Resources\NOTICE.txt','Uninstall.exe') {
             if (!(Test-Path (Join-Path $dir $file))) { throw "Missing $file" }
           }
-          $app = Start-Process -FilePath "$dir\ScreenMesh.exe" -PassThru
+          Add-Type -Namespace ScreenMesh -Name Desktop -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+          public static extern System.IntPtr FindWindow(string name, System.IntPtr title);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern int GetWindowLongW(System.IntPtr hwnd, int index);
+          '@
+          $log = Join-Path $env:RUNNER_TEMP 'screenmesh-stderr.log'
+          $app = Start-Process -FilePath "$dir\ScreenMesh.exe" -PassThru -RedirectStandardError $log
           try {
             $ready = $false
             for ($i=0; $i -lt 30; $i++) {
@@ -168,11 +175,15 @@ jobs:
               }
             }
             if (!$ready) { throw 'WebView2 startup failed' }
-            $shell = Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $app.SessionId
+            # An Explorer process can run without a taskbar on the runner's desktop.
+            $shell = [ScreenMesh.Desktop]::FindWindow('Shell_TrayWnd', [IntPtr]::Zero) -ne [IntPtr]::Zero
+            $toolWindow = ([ScreenMesh.Desktop]::GetWindowLongW($app.MainWindowHandle, -20) -band 0x80) -ne 0
+            Write-Host "Desktop has taskbar: $shell. ScreenMesh hidden from taskbar: $toolWindow."
+            if ($shell -and !$toolWindow) { throw 'ScreenMesh did not enter tray mode' }
             if (!$app.CloseMainWindow()) { throw 'Could not close the main window' }
             if ($app.WaitForExit(2000)) {
-              if ($shell) { throw 'ScreenMesh exited instead of hiding in the tray' }
-              Write-Host 'No Explorer in this session. Verified normal close without a tray.'
+              if ($shell -or $toolWindow -or $app.ExitCode -ne 0) { throw "ScreenMesh unexpectedly exited with code $($app.ExitCode)" }
+              Write-Host 'No taskbar on this desktop. Verified normal close without a tray.'
             } else {
               $app.Refresh()
               if ($app.MainWindowHandle -ne 0) { throw 'The main window did not hide' }
@@ -186,11 +197,13 @@ jobs:
               if ($app.MainWindowTitle -ne 'ScreenMesh') { throw 'The original window was not restored' }
               $quit = Start-Process -FilePath "$dir\ScreenMesh.exe" -ArgumentList '--quit' -Wait -PassThru
               if ($quit.ExitCode -ne 0 -or !$app.WaitForExit(10000)) { throw 'Explicit exit failed' }
+              Write-Host 'Verified hide, restore through second launch and explicit quit.'
             }
           } finally {
             if (!$app.HasExited) {
               Stop-Process -Id $app.Id
             }
+            if (Test-Path $log) { Get-Content $log }
           }
           $result = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
           if ($result.ExitCode -ne 0 -or (Test-Path "$dir\ScreenMesh.exe")) { throw 'Uninstall failed' }

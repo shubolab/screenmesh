@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"unsafe"
 
 	webview "github.com/jchv/go-webview2"
@@ -128,14 +129,23 @@ func (a *app) installTray(w webview.WebView, background bool) *systemTray {
 	copy(t.icon.tip[:], windows.StringToUTF16("ScreenMesh"))
 	// The WebView's class owns the shared icon from the EXE resource.
 	t.icon.icon, _, _ = user32.NewProc("GetClassLongPtrW").Call(a.window, ^uintptr(33)) // GCLP_HICONSM = -34
+	if t.icon.icon == 0 {
+		t.icon.icon, _, _ = user32.NewProc("GetClassLongPtrW").Call(a.window, ^uintptr(13)) // GCLP_HICON = -14
+	}
+	if t.icon.icon == 0 {
+		t.icon.icon, _, _ = user32.NewProc("LoadIconW").Call(0, 32512) // IDI_APPLICATION
+	}
 	t.taskbarCreated, _, _ = user32.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(ptr("TaskbarCreated"))))
 	if t.icon.icon != 0 && t.taskbarCreated != 0 && setSubclass.Find() == nil && defSubclassProc.Find() == nil {
-		if ok, _, _ := setSubclass.Call(a.window, windows.NewCallback(t.callback), 1, 0); ok != 0 {
+		if ok, _, err := setSubclass.Call(a.window, windows.NewCallback(t.callback), 1, 0); ok != 0 {
 			t.register(background)
 			return t
+		} else {
+			log.Printf("SetWindowSubclass failed: %v", err)
 		}
 	}
 	// Shell unavailable: leave a regular, visible window with a working X.
+	log.Printf("Tray unavailable (icon=%t, taskbar message=%t)", t.icon.icon != 0, t.taskbarCreated != 0)
 	showWindow.Call(a.window, windows.SW_SHOW)
 	return t
 }
@@ -156,6 +166,9 @@ func (t *systemTray) register(background bool) {
 	// Explorer also broadcasts TaskbarCreated after some display changes.
 	// An existing icon can be updated instead of registering it twice.
 	ready := t.notify(nimAdd) || t.notify(nimModify)
+	if !ready {
+		log.Print("Shell_NotifyIconW could not register a tray icon")
+	}
 	if ready && t.registered {
 		return
 	}
